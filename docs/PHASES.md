@@ -41,11 +41,12 @@ Build FlowForge **one phase at a time**. Each phase is a self-contained vertical
 - **Goal:** Run a real multi-task DAG end-to-end inside the Control Plane with durable PostgreSQL state, guarded transitions, fan-out/fan-in concurrency safety, and restart recovery.
 - **Deliverables:**
   - `V2__create_executions_and_attempts.sql`: `workflow_executions`, `task_executions`, `task_attempts`, fencing-token sequence, idempotency unique constraint `(caller_id, workflow_name, idempotency_key)` + `input_hash`, scheduler indexes.
-  - Centralized `TaskStateMachine` & `WorkflowStateMachine` enforcing every legal transition.
-  - `taskspi` package (`TaskHandler`, `TaskContext`, `TaskResult`, `TaskFailure`) + 2-3 sample handlers (e.g., `echo`, `http.mock`, `delay`).
+  - Centralized `TaskStatus` & `WorkflowStatus` enums enforcing every legal transition.
+  - `taskspi` package (`TaskHandler`, `TaskContext`) + an `echo` sample handler. Any handler exception fails the task permanently; `TaskFailure`-style retry classification arrives with retries in Phase 3.
   - `ExecutionService`: idempotent `POST /api/v1/executions` (`200` replay on matching hash, `409` on payload conflict), `GET /api/v1/executions/{id}`, `GET /api/v1/executions/{id}/attempts`.
   - Fan-in scheduler using `SELECT ... FROM workflow_executions WHERE id = :id FOR UPDATE` on terminal task completion to unlock downstream tasks and evaluate workflow completion.
-  - In-process bounded `ExecutorService` runner + injected `java.time.Clock`.
+  - In-process bounded `ExecutorService` runner polling PostgreSQL (`FOR UPDATE SKIP LOCKED`). Timestamps come from PostgreSQL `now()`; the injected `java.time.Clock` arrives in Phase 3 with the first time-based decisions (leases, backoff, timeouts).
+  - Known limitation (closed by Phase 3): a task that was `DISPATCHED`/`RUNNING` when the process died stays there until lease expiry and the recovery sweeper exist.
 - **Tests & Verification:**
   - Exhaustive unit tests for valid and illegal state transitions.
   - Testcontainers integration tests proving: (1) `A -> [B, C] -> D` runs `B` and `C` concurrently and runs `D` only after both succeed, (2) `D` receives outputs of `B` and `C`, (3) idempotency replay vs. conflict (`409`), (4) restarting the Spring context resumes unfinished workflows from PostgreSQL.

@@ -19,6 +19,13 @@ class ArchitectureTest {
 		.resideInAnyPackage("java..", "..domain..");
 
 	@ArchTest
+	static final ArchRule taskSpiIsPureJava = classes().that()
+		.resideInAPackage("..taskspi..")
+		.should()
+		.onlyDependOnClassesThat()
+		.resideInAnyPackage("java..", "..taskspi..");
+
+	@ArchTest
 	static final ArchRule controllersDoNotUseRepositories = noClasses().that()
 		.resideInAPackage("..api..")
 		.should()

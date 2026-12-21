@@ -1,0 +1,240 @@
+package com.piyush.flowforge;
+
+import com.jayway.jsonpath.JsonPath;
+import com.piyush.flowforge.application.ExecutionService;
+import com.piyush.flowforge.application.TaskLifecycleService;
+import com.piyush.flowforge.application.WorkflowDefinitionService;
+import com.piyush.flowforge.domain.WorkflowDefinition;
+import com.piyush.flowforge.domain.WorkflowDefinition.TaskDefinition;
+import com.piyush.flowforge.domain.WorkflowExecution;
+import com.piyush.flowforge.domain.WorkflowExecution.TaskAttempt;
+import com.piyush.flowforge.domain.WorkflowExecution.TaskExecution;
+import com.piyush.flowforge.domain.WorkflowStatus;
+import com.piyush.flowforge.taskspi.TaskContext;
+import com.piyush.flowforge.taskspi.TaskHandler;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.assertj.MockMvcTester;
+import org.springframework.test.web.servlet.assertj.MvcTestResult;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
+
+import static com.piyush.flowforge.domain.TaskStatus.FAILED;
+import static com.piyush.flowforge.domain.TaskStatus.SKIPPED;
+import static com.piyush.flowforge.domain.TaskStatus.SUCCEEDED;
+import static com.piyush.flowforge.domain.WorkflowStatus.COMPLETED;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+
+@SpringBootTest(properties = { "flowforge.handlers.allowed=echo,barrier,collect,boom",
+		"flowforge.runner.poll-interval-ms=20" })
+@AutoConfigureMockMvc
+@Import({ TestcontainersConfiguration.class, ExecutionEngineTests.TestHandlers.class })
+class ExecutionEngineTests {
+
+	@Autowired
+	MockMvcTester mvc;
+
+	@Autowired
+	ExecutionService executions;
+
+	@Autowired
+	TaskLifecycleService lifecycle;
+
+	@Autowired
+	WorkflowDefinitionService definitions;
+
+	@Test
+	void runsIndependentBranchesConcurrentlyAndJoinsOnlyAfterBoth() {
+		publish("diamond", task("a", "echo"), task("b", "barrier", "a"), task("c", "barrier", "a"),
+				task("d", "collect", "b", "c"));
+
+		WorkflowExecution done = awaitTerminal(submit("diamond", Map.of("orderId", 42)));
+
+		assertThat(done.status()).isEqualTo(COMPLETED);
+		assertThat(done.tasks()).extracting(TaskExecution::status).containsOnly(SUCCEEDED);
+		assertThat(taskOf(done, "a").output()).isEqualTo(Map.of("orderId", 42));
+		assertThat(taskOf(done, "d").output())
+			.isEqualTo(Map.of("received", Map.of("b", Map.of("task", "b"), "c", Map.of("task", "c"))));
+
+		List<TaskAttempt> attempts = executions.findAttempts(done.id()).orElseThrow();
+		assertThat(attempts).hasSize(4).allSatisfy(attempt -> assertThat(attempt.attemptNumber()).isEqualTo(1));
+		TaskAttempt join = attemptOf(attempts, "d");
+		assertThat(join.startedAt()).isAfterOrEqualTo(attemptOf(attempts, "b").finishedAt())
+			.isAfterOrEqualTo(attemptOf(attempts, "c").finishedAt());
+	}
+
+	@Test
+	void failFastSkipsDownstreamTasksAndRecordsTheError() {
+		publish("failing", task("a", "boom"), task("b", "echo", "a"), task("c", "echo", "b"));
+
+		WorkflowExecution done = awaitTerminal(submit("failing", Map.of()));
+
+		assertThat(done.status()).isEqualTo(WorkflowStatus.FAILED);
+		assertThat(taskOf(done, "a").status()).isEqualTo(FAILED);
+		assertThat(taskOf(done, "b").status()).isEqualTo(SKIPPED);
+		assertThat(taskOf(done, "c").status()).isEqualTo(SKIPPED);
+		assertThat(executions.findAttempts(done.id()).orElseThrow()).singleElement()
+			.satisfies(attempt -> {
+				assertThat(attempt.taskKey()).isEqualTo("a");
+				assertThat(attempt.status()).isEqualTo(FAILED);
+				assertThat(attempt.errorMessage()).isEqualTo("IllegalStateException: boom");
+			});
+	}
+
+	@Test
+	void staleCompletionCannotChangeAFinishedTask() {
+		publish("single", task("a", "echo"));
+		WorkflowExecution done = awaitTerminal(submit("single", Map.of("v", 1)));
+		TaskExecution task = taskOf(done, "a");
+
+		assertThat(lifecycle.complete(task.id(), Long.MAX_VALUE, Map.of("forged", true))).isFalse();
+		assertThat(lifecycle.fail(task.id(), Long.MAX_VALUE, "forged")).isFalse();
+
+		WorkflowExecution after = executions.find(done.id()).orElseThrow();
+		assertThat(taskOf(after, "a").output()).isEqualTo(Map.of("v", 1));
+		assertThat(after.status()).isEqualTo(COMPLETED);
+	}
+
+	@Test
+	void idempotencyKeyReplaysSameRequestAndRejectsDifferentInput() throws Exception {
+		publish("idempotent", task("a", "echo"));
+
+		MvcTestResult first = submitHttp("key-1", "{\"x\": 1, \"y\": 2}");
+		assertThat(first).hasStatus(HttpStatus.CREATED);
+		String id = JsonPath.read(first.getResponse().getContentAsString(), "$.id");
+		assertThat(first).hasHeader("Location", "http://localhost/api/v1/executions/" + id);
+
+		assertThat(submitHttp("key-1", "{\"y\": 2, \"x\": 1}")).hasStatusOk()
+			.bodyJson()
+			.extractingPath("$.id")
+			.isEqualTo(id);
+
+		assertThat(submitHttp("key-1", "{\"x\": 2}")).hasStatus(HttpStatus.CONFLICT);
+		assertThat(submitHttp("key-2", "{\"x\": 2}")).hasStatus(HttpStatus.CREATED);
+	}
+
+	@Test
+	void rejectsSubmissionWithoutIdempotencyKeyOrUnknownWorkflow() {
+		assertThat(mvc.post()
+			.uri("/api/v1/executions")
+			.contentType(MediaType.APPLICATION_JSON)
+			.content("{\"workflowName\": \"idempotent\", \"version\": 1}")).hasStatus(HttpStatus.BAD_REQUEST);
+
+		assertThat(mvc.post()
+			.uri("/api/v1/executions")
+			.header("Idempotency-Key", "k")
+			.contentType(MediaType.APPLICATION_JSON)
+			.content("{\"workflowName\": \"missing\", \"version\": 1}")).hasStatus(HttpStatus.NOT_FOUND);
+	}
+
+	@Test
+	void exposesExecutionAndAttemptsOverHttp() {
+		publish("http-view", task("a", "echo"));
+		UUID id = awaitTerminal(submit("http-view", Map.of("k", "v"))).id();
+
+		assertThat(mvc.get().uri("/api/v1/executions/{id}", id)).hasStatusOk()
+			.bodyJson()
+			.isLenientlyEqualTo("""
+					{"workflowName": "http-view", "workflowVersion": 1, "status": "COMPLETED", "input": {"k": "v"},
+					 "tasks": [{"key": "a", "status": "SUCCEEDED", "attemptCount": 1, "output": {"k": "v"}}]}""");
+		assertThat(mvc.get().uri("/api/v1/executions/{id}/attempts", id)).hasStatusOk()
+			.bodyJson()
+			.extractingPath("$[0].status")
+			.isEqualTo("SUCCEEDED");
+		assertThat(mvc.get().uri("/api/v1/executions/{id}", UUID.randomUUID())).hasStatus(HttpStatus.NOT_FOUND);
+		assertThat(mvc.get().uri("/api/v1/executions/{id}/attempts", UUID.randomUUID()))
+			.hasStatus(HttpStatus.NOT_FOUND);
+	}
+
+	private void publish(String name, TaskDefinition... tasks) {
+		definitions.publish(new WorkflowDefinition(name, 1, List.of(tasks)));
+	}
+
+	private UUID submit(String workflowName, Map<String, Object> input) {
+		return executions.submit(UUID.randomUUID().toString(), workflowName, 1, input).execution().id();
+	}
+
+	private MvcTestResult submitHttp(String idempotencyKey, String inputJson) {
+		return mvc.post()
+			.uri("/api/v1/executions")
+			.header("Idempotency-Key", idempotencyKey)
+			.contentType(MediaType.APPLICATION_JSON)
+			.content("{\"workflowName\": \"idempotent\", \"version\": 1, \"input\": " + inputJson + "}")
+			.exchange();
+	}
+
+	private WorkflowExecution awaitTerminal(UUID executionId) {
+		return await().atMost(Duration.ofSeconds(15))
+			.until(() -> executions.find(executionId).orElseThrow(), execution -> execution.status().isTerminal());
+	}
+
+	private static TaskDefinition task(String key, String handlerType, String... dependsOn) {
+		return new TaskDefinition(key, handlerType, List.of(dependsOn));
+	}
+
+	private static TaskExecution taskOf(WorkflowExecution execution, String key) {
+		return execution.tasks().stream().filter(task -> task.key().equals(key)).findFirst().orElseThrow();
+	}
+
+	private static TaskAttempt attemptOf(List<TaskAttempt> attempts, String key) {
+		return attempts.stream().filter(attempt -> attempt.taskKey().equals(key)).findFirst().orElseThrow();
+	}
+
+	@TestConfiguration(proxyBeanMethods = false)
+	static class TestHandlers {
+
+		/** Both branch tasks must be inside the barrier at once, which only happens if they run concurrently. */
+		@Bean
+		TaskHandler barrier() {
+			CyclicBarrier bothBranchesRunning = new CyclicBarrier(2);
+			return handler("barrier", context -> {
+				bothBranchesRunning.await(10, TimeUnit.SECONDS);
+				return Map.of("task", context.taskKey());
+			});
+		}
+
+		@Bean
+		TaskHandler collect() {
+			return handler("collect", context -> Map.of("received", context.dependencyOutputs()));
+		}
+
+		@Bean
+		TaskHandler boom() {
+			return handler("boom", context -> {
+				throw new IllegalStateException("boom");
+			});
+		}
+
+		private static TaskHandler handler(String type, Body body) {
+			return new TaskHandler() {
+				@Override
+				public String handlerType() {
+					return type;
+				}
+
+				@Override
+				public Map<String, Object> execute(TaskContext context) throws Exception {
+					return body.run(context);
+				}
+			};
+		}
+
+		interface Body {
+
+			Map<String, Object> run(TaskContext context) throws Exception;
+		}
+	}
+}

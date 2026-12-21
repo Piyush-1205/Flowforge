@@ -140,7 +140,7 @@ During Phases 1–3, FlowForge stays a **single Maven module** (`com.piyush.flow
 
 ### 5.2 Task State Machine
 
-Legal transitions are enforced centrally in `TaskStateMachine` (never ad-hoc string updates):
+Legal transitions are enforced centrally in the `TaskStatus` enum (`domain`); every conditional SQL status update checks it first (never ad-hoc string updates):
 
 ```text
 PENDING
@@ -148,7 +148,8 @@ PENDING
   └─> SKIPPED             (upstream dependency FAILED/TIMED_OUT/CANCELLED under fail-fast)
 
 READY
-  ├─> DISPATCHED          (outbox dispatch row committed atomically)
+  ├─> DISPATCHED          (outbox dispatch row committed atomically; in-process runner claim before Phase 4)
+  ├─> SKIPPED             (another task FAILED under fail-fast before this one was dispatched)
   └─> CANCELLED           (workflow cancelled before dispatch)
 
 DISPATCHED
@@ -177,9 +178,9 @@ Terminal task states: `SUCCEEDED`, `FAILED`, `TIMED_OUT`, `CANCELLED`, `SKIPPED`
 
 ### 5.3 Workflow State Machine
 
-States: `CREATED -> RUNNING -> COMPLETED | FAILED | TIMED_OUT | CANCELLING -> CANCELLED`.
+States: `RUNNING -> COMPLETED | FAILED | TIMED_OUT | CANCELLING -> CANCELLED`, enforced by the `WorkflowStatus` enum. There is no `CREATED` state: the execution row, its task rows and the root tasks' `READY` status commit in one transaction, so an execution is never observable before it is runnable.
 
-- **MVP Failure Policy (Fail-Fast):** When any task enters terminal `FAILED` or `TIMED_OUT`, all remaining `PENDING` tasks transition to `SKIPPED`, already-`RUNNING` independent tasks either finish or receive `CANCEL_REQUESTED` according to workflow policy, and once all tasks are terminal the workflow transitions to `FAILED` (or `TIMED_OUT`).
+- **MVP Failure Policy (Fail-Fast):** When any task enters terminal `FAILED` or `TIMED_OUT`, all not-yet-started (`PENDING`/`READY`) tasks transition to `SKIPPED`, already-`DISPATCHED`/`RUNNING` tasks are allowed to finish (cooperative `CANCEL_REQUESTED` arrives in Phase 3), and once all tasks are terminal the workflow transitions to `FAILED`.
 
 ### 5.4 DAG & Data Passing Rules
 
