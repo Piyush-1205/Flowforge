@@ -1,0 +1,136 @@
+# FlowForge — Phased Implementation & GitHub Commit Roadmap
+
+Build FlowForge **one phase at a time**. Each phase is a self-contained vertical slice that compiles, passes all tests, and maps cleanly to one GitHub commit (or PR). Start a fresh planning/coding session for each phase referencing `docs/PROJECT_BLUEPRINT.md` and this file.
+
+**Implementation style (every phase):** Use the **smallest** set of files and lines that still meets the phase deliverables and tests. Follow conventional **controller → service → repository** layering plus pure-Java `domain` where required—no extra types for appearance. Full rules: `docs/PROJECT_BLUEPRINT.md` §15 and `.cursor/rules/flowforge.mdc`.
+
+---
+
+## Phase 0 — Blueprint, ADRs, Rules & Roadmap (Docs Only)
+
+- **Goal:** Lock down architectural decisions, fill in the complete specification, and configure workspace rules before writing application code.
+- **Deliverables:**
+  - `docs/PROJECT_BLUEPRINT.md`
+  - `docs/PHASES.md`
+  - `docs/adr/ADR-001` through `ADR-004`
+  - `.cursor/rules/flowforge.mdc`
+- **Verification:** Review documents; confirm no unintended changes to `pom.xml` or `src/`.
+- **Suggested GitHub Commit:** `docs: add FlowForge blueprint, ADRs, and phased roadmap`
+
+---
+
+## Phase 1 — Definition Registry & Database Foundation
+
+- **Goal:** Stand up PostgreSQL + Flyway, pure-Java DAG validation, immutable workflow definitions, and the first REST endpoints.
+- **Deliverables:**
+  - Update `pom.xml` with Spring Web, Spring Validation, Spring Data JDBC (or JPA with `ddl-auto=validate`), PostgreSQL driver, Flyway, Testcontainers PostgreSQL, and ArchUnit.
+  - `V1__create_workflow_definitions.sql` Flyway migration (`UNIQUE(name, version)`).
+  - Pure-Java `domain` package: `WorkflowDefinition`, `TaskDefinition`, `DagValidator` (unique task keys, valid dependency references, Kahn's algorithm cycle detection, handler allowlist check).
+  - `api` endpoints: `POST /api/v1/workflows`, `GET /api/v1/workflows/{name}/versions/{version}`, consistent RFC 7807 `ProblemDetail` error responses.
+  - ArchUnit test asserting `domain` has zero Spring/SQL imports.
+- **Tests & Verification:**
+  - Unit tests for linear, diamond, multi-root, self-loop, 2-node cycle, 3-node cycle, missing dependency, and unknown handler definitions.
+  - Testcontainers integration tests for persisting, versioning, duplicate version rejection (`409`), and fetching definitions.
+  - Command: `./mvnw test`
+- **Suggested GitHub Commit:** `feat(registry): add PostgreSQL/Flyway setup, DAG validator, and definition API`
+
+---
+
+## Phase 2 — Execution Engine, State Machine & In-Process Runner (Milestone 1)
+
+- **Goal:** Run a real multi-task DAG end-to-end inside the Control Plane with durable PostgreSQL state, guarded transitions, fan-out/fan-in concurrency safety, and restart recovery.
+- **Deliverables:**
+  - `V2__create_executions_and_attempts.sql`: `workflow_executions`, `task_executions`, `task_attempts`, fencing-token sequence, idempotency unique constraint `(caller_id, workflow_name, idempotency_key)` + `input_hash`, scheduler indexes.
+  - Centralized `TaskStateMachine` & `WorkflowStateMachine` enforcing every legal transition.
+  - `taskspi` package (`TaskHandler`, `TaskContext`, `TaskResult`, `TaskFailure`) + 2-3 sample handlers (e.g., `echo`, `http.mock`, `delay`).
+  - `ExecutionService`: idempotent `POST /api/v1/executions` (`200` replay on matching hash, `409` on payload conflict), `GET /api/v1/executions/{id}`, `GET /api/v1/executions/{id}/attempts`.
+  - Fan-in scheduler using `SELECT ... FROM workflow_executions WHERE id = :id FOR UPDATE` on terminal task completion to unlock downstream tasks and evaluate workflow completion.
+  - In-process bounded `ExecutorService` runner + injected `java.time.Clock`.
+- **Tests & Verification:**
+  - Exhaustive unit tests for valid and illegal state transitions.
+  - Testcontainers integration tests proving: (1) `A -> [B, C] -> D` runs `B` and `C` concurrently and runs `D` only after both succeed, (2) `D` receives outputs of `B` and `C`, (3) idempotency replay vs. conflict (`409`), (4) restarting the Spring context resumes unfinished workflows from PostgreSQL.
+  - Command: `./mvnw test`
+- **Suggested GitHub Commit:** `feat(engine): add execution state machine, fan-in scheduler, and in-process runner`
+
+---
+
+## Phase 3 — Leases, Fencing Tokens, Retries, Timeouts & Cancellation
+
+- **Goal:** Make task execution resilient to worker crashes, stale completions, transient failures, timeouts, and operator cancellation—all verified deterministically with an injected `Clock`.
+- **Deliverables:**
+  - Worker coordination endpoints: `POST /api/v1/worker/tasks/{id}/claim`, `/heartbeat`, `/complete`, `/fail`.
+  - Monotonic `fencing_token` issuance on every claim; strict rejection (`409 STALE_FENCING_TOKEN`) when a stale/zombie worker submits heartbeat/complete/fail.
+  - `RetryPolicy` (transient vs. permanent classification, exponential backoff with full jitter, `max_attempts`) and `TimeoutPolicy` (task & workflow deadlines).
+  - Control-plane recovery sweeper: recovers unclaimed `DISPATCHED` timeouts, expired `RUNNING` leases, due `RETRY_WAIT` tasks, and timed-out workflows/tasks.
+  - Cooperative cancellation (`POST /api/v1/executions/{id}/cancel` with optimistic version check; heartbeat returns `cancelRequested = true`; remaining `PENDING` tasks transition to `SKIPPED`).
+  - Operator endpoints: `GET /api/v1/tasks/failed` (DLQ view) and `POST /api/v1/executions/{id}/tasks/{taskId}/retry`.
+- **Tests & Verification:**
+  - Deterministic `Clock` unit & integration tests (zero `Thread.sleep`) proving: lease expiry recovery, zombie worker rejection (`409`), retry backoff & exhaustion into DLQ, non-retryable fast failure, task/workflow timeouts, and cooperative cancellation.
+  - Command: `./mvnw test`
+- **Suggested GitHub Commit:** `feat(reliability): add leases, fencing tokens, retries, timeouts, and cancellation`
+
+---
+
+## Phase 4 — Multi-Module Split, Transactional Outbox & Distributed Worker Runtime
+
+- **Goal:** Separate the standalone worker process and wire Kafka dispatch via the transactional outbox pattern.
+- **Deliverables:**
+  - Refactor Maven build into 3 clean modules: `modules/task-spi`, `modules/control-plane`, `modules/worker-runtime` (with root aggregator `pom.xml`).
+  - `V3__create_outbox_events.sql` with partial index `WHERE published_at IS NULL`.
+  - Transactional outbox insertion when tasks become `DISPATCHED` + batched outbox publisher (`FOR UPDATE SKIP LOCKED`) emitting versioned Kafka envelopes (`flowforge.tasks.dispatch`, `flowforge.events`).
+  - Standalone `worker-runtime` Spring Boot app: consumes Kafka dispatch hints, claims lease via Control Plane HTTP API, runs `TaskHandler` in bounded pool, heartbeats at `leaseDuration / 3`, reports outcome with `fencing_token`. Zero direct PostgreSQL dependency in `worker-runtime`.
+  - `infra/docker-compose.yml` running PostgreSQL 16 + Kafka (KRaft).
+- **Tests & Verification:**
+  - End-to-end Testcontainers test (PostgreSQL + Kafka) running Control Plane and Worker Runtime together across a fan-out/fan-in workflow.
+  - ArchUnit / Maven dependency check proving `worker-runtime` does not depend on `control-plane` or PostgreSQL drivers.
+  - Command: `./mvnw verify`
+- **Suggested GitHub Commit:** `feat(distributed): split worker runtime and add transactional outbox with Kafka dispatch`
+
+---
+
+## Phase 5 — Failure-Injection & Chaos Verification Suite
+
+- **Goal:** Produce reproducible, automated proof that FlowForge preserves every reliability invariant under real failures.
+- **Deliverables:**
+  - Dedicated Testcontainers chaos test suite (`tests/e2e` or `control-plane` chaos profile) covering 5 mandatory scenarios:
+    1. **Duplicate Kafka delivery:** Deliver the same `TASK_DISPATCHED` event multiple times -> exactly one claim succeeds; zero duplicate transitions.
+    2. **Worker crash mid-task:** Kill/freeze worker after claim -> sweeper recovers task after lease expiry -> second worker completes workflow.
+    3. **Zombie worker (network partition):** Worker 1 stalls past lease expiry, Worker 2 claims (`fencing_token = 2`) and completes -> Worker 1 wakes up and posts completion (`fencing_token = 1`) -> rejected with `409`; final output remains Worker 2's.
+    4. **Outbox crash recovery:** Crash publisher after Kafka send but before `published_at` commit -> restart replays row -> duplicate Kafka message handled idempotently.
+    5. **Control plane restart:** Restart control plane mid-workflow -> sweeper and outbox resume without losing tasks.
+  - `docs/FAILURE_INJECTION_REPORT.md` summarizing each scenario, expected invariant, and observed test evidence.
+- **Tests & Verification:**
+  - Command: `./mvnw verify -Pchaos`
+- **Suggested GitHub Commit:** `test(chaos): add failure-injection suite and reliability verification report`
+
+---
+
+## Phase 6 — Security, Auditability & Operational Controls
+
+- **Goal:** Harden trust boundaries, add immutable audit trails, and ensure clean shutdown behavior.
+- **Deliverables:**
+  - Separate authentication for API users/operators vs. scoped worker tokens (roles: `WORKFLOW_AUTHOR`, `OPERATOR`, `ADMIN`, `WORKER`).
+  - Input/output payload size enforcement (64 KB inline), pagination cap (max 100), and HTTP/DB request timeouts.
+  - Log and API response redaction filter for credentials, tokens, and secret keys.
+  - `V4__create_audit_logs.sql` + immutable audit recording for publish, execute, cancel, manual retry, and admin actions.
+  - Graceful shutdown for both Control Plane and Worker Runtime (stop polling, drain/release active leases within bounded window) + Spring Actuator `/actuator/health/liveness` and `/readiness`.
+- **Tests & Verification:**
+  - Security integration tests verifying role enforcement (`401`/`403`), worker unable to call operator endpoints, user unable to call worker endpoints, secret redaction in logs/responses, and audit log persistence.
+  - Command: `./mvnw verify`
+- **Suggested GitHub Commit:** `feat(security): add auth/RBAC, secret redaction, audit logs, and graceful shutdown`
+
+---
+
+## Phase 7 — Observability, OpenAPI & Reproducible Benchmarks
+
+- **Goal:** Instrument the full request-to-worker lifecycle and publish measured, reproducible performance numbers.
+- **Deliverables:**
+  - Micrometer/Prometheus low-cardinality metrics (execution counts, queue wait & execution duration histograms, retries, lease expirations, stale fencing rejections, outbox lag).
+  - Structured JSON logs (Logback) with MDC `correlationId`, `workflowExecutionId`, `taskExecutionId`, `attemptNumber`.
+  - OpenTelemetry trace propagation across REST -> Outbox -> Kafka headers -> Worker -> Control Plane callback.
+  - OpenAPI 3 documentation (`springdoc-openapi`) + Prometheus/Grafana configs under `infra/`.
+  - `tests/performance/` k6 benchmark scripts + `docs/BENCHMARK_REPORT.md` documenting environment specs and measured throughput + p50/p95/p99 latencies (never fabricated numbers).
+- **Tests & Verification:**
+  - Verify `/actuator/prometheus` metric exposure (no high-cardinality labels) and run k6 baseline against Docker Compose stack.
+  - Command: `./mvnw verify` + `k6 run tests/performance/workflow-load.js`
+- **Suggested GitHub Commit:** `feat(observability): add metrics, tracing, OpenAPI docs, and k6 benchmarks`

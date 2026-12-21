@@ -1,0 +1,34 @@
+---
+description: FlowForge architecture invariants, phased workflow rules, and engineering standards
+alwaysApply: true
+---
+
+# FlowForge Engineering Rules
+
+Treat `docs/PROJECT_BLUEPRINT.md`, `docs/PHASES.md`, and `docs/adr/` as the authoritative source of truth for FlowForge.
+
+## Professional Code Shape (Non-Negotiable)
+- **Minimal files and minimal code:** Do not split work across extra types when the same feature can be clear and maintainable in fewer places (e.g. two cohesive classes, not five thin wrappers). No speculative helpers, factories, or duplicate DTOs.
+- **Standard Spring Boot layering:** `controller` → `service` → `repository` for API features; pure Java `domain` for state machines and validation; orchestration in `application`/service only. Controllers stay thin; repositories own SQL/persistence.
+- **Modular, not fragmented:** Use blueprint packages (`domain`, `application`, `persistence`, `api`, `scheduler`, `taskspi`)—not parallel `impl`/`helper`/`manager` sprawl. Abstractions only when they protect an ADR invariant, enable testing, or remove real duplication.
+- **Ship like a production repo:** Prefer the shorter correct solution. Avoid boilerplate-heavy, over-layered layouts that add indirection without reliability or clarity. See `docs/PROJECT_BLUEPRINT.md` §15.
+
+## Phased Delivery Rules
+1. Never implement multiple phases or the entire project in one pass. Work strictly one phase from `docs/PHASES.md` at a time so each phase produces a clean, reviewable, tested GitHub commit.
+2. Before writing code for a phase, summarize: objective, affected packages/modules, schema/API/event changes, failure & concurrency considerations, and test plan.
+3. Ask before deviating from any locked-in ADR or reliability guarantee; document approved architectural changes as a new ADR under `docs/adr/`.
+
+## Core Distributed-Systems Invariants
+4. **PostgreSQL is authoritative; no Redis in MVP.** Only the Control Plane accesses PostgreSQL; workers communicate strictly through authenticated Control Plane HTTP APIs and Kafka.
+5. **Never claim exactly-once execution.** Delivery is at-least-once via transactional outbox + Kafka thin dispatch hints + PostgreSQL reconciliation sweeper. Guard all state transitions with conditional SQL updates and monotonic fencing tokens (`409 STALE_FENCING_TOKEN` for stale/zombie completions).
+6. **Fan-in concurrency safety:** Terminal task transitions must acquire a `SELECT ... FOR UPDATE` lock on the parent `workflow_executions` row before evaluating downstream dependencies or marking the workflow terminal.
+7. **Centralized state machines:** All task and workflow state transitions go through `domain` state machines—never scattered ad-hoc status updates. Keep `task_attempts` append-only and separate from `task_executions`.
+8. **Deterministic time:** Inject `java.time.Clock` into all scheduling, lease, timeout, and backoff logic. Never write tests that depend on arbitrary `Thread.sleep` durations.
+
+## Code Quality, Persistence & Operations
+9. Keep `domain` pure Java (zero Spring, JDBC, or Kafka imports), verified with ArchUnit. Stay single-module through Phase 3; split into 3 Maven modules (`task-spi`, `control-plane`, `worker-runtime`) only in Phase 4.
+10. Manage all database schema changes with Flyway migrations. Never use Hibernate `ddl-auto=update` or `create`.
+11. Enforce bounded concurrency (thread pools, batch sizes, Kafka poll limits), payload limits (64 KB inline), explicit timeouts, and graceful shutdown.
+12. Never commit, log, or return secrets, credentials, tokens, or unredacted sensitive payloads.
+13. Every meaningful feature requires unit and Testcontainers integration tests (PostgreSQL/Kafka). Never fabricate benchmark numbers—publish reproducible scripts and measured results only.
+14. Explain key design and concurrency decisions clearly so every guarantee and limitation can be defended in code review or interviews.
