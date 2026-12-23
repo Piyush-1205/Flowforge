@@ -1,15 +1,17 @@
 package com.piyush.flowforge;
 
 import com.jayway.jsonpath.JsonPath;
-import com.piyush.flowforge.application.ExecutionService;
-import com.piyush.flowforge.application.TaskLifecycleService;
-import com.piyush.flowforge.application.WorkflowDefinitionService;
+import com.piyush.flowforge.service.ExecutionService;
+import com.piyush.flowforge.service.TaskLifecycleService;
+import com.piyush.flowforge.service.WorkflowDefinitionService;
 import com.piyush.flowforge.domain.WorkflowDefinition;
 import com.piyush.flowforge.domain.WorkflowDefinition.TaskDefinition;
 import com.piyush.flowforge.domain.WorkflowExecution;
 import com.piyush.flowforge.domain.WorkflowExecution.TaskAttempt;
 import com.piyush.flowforge.domain.WorkflowExecution.TaskExecution;
+import com.piyush.flowforge.domain.TaskStatus;
 import com.piyush.flowforge.domain.WorkflowStatus;
+import com.piyush.flowforge.taskspi.RetryableTaskException;
 import com.piyush.flowforge.taskspi.TaskContext;
 import com.piyush.flowforge.taskspi.TaskHandler;
 import org.junit.jupiter.api.Test;
@@ -28,6 +30,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 
@@ -38,8 +41,9 @@ import static com.piyush.flowforge.domain.WorkflowStatus.COMPLETED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
-@SpringBootTest(properties = { "flowforge.handlers.allowed=echo,barrier,collect,boom",
-		"flowforge.runner.poll-interval-ms=20" })
+@SpringBootTest(properties = { "flowforge.handlers.allowed=echo,barrier,collect,boom,flaky,blocking",
+		"flowforge.runner.poll-interval-ms=20", "flowforge.sweeper.interval-ms=20", "flowforge.retry.base-delay=10ms",
+		"flowforge.retry.max-delay=50ms", "flowforge.lease.duration=600ms" })
 @AutoConfigureMockMvc
 @Import({ TestcontainersConfiguration.class, ExecutionEngineTests.TestHandlers.class })
 class ExecutionEngineTests {
@@ -101,11 +105,40 @@ class ExecutionEngineTests {
 		TaskExecution task = taskOf(done, "a");
 
 		assertThat(lifecycle.complete(task.id(), Long.MAX_VALUE, Map.of("forged", true))).isFalse();
-		assertThat(lifecycle.fail(task.id(), Long.MAX_VALUE, "forged")).isFalse();
+		assertThat(lifecycle.fail(task.id(), Long.MAX_VALUE, "forged", true)).isFalse();
 
 		WorkflowExecution after = executions.find(done.id()).orElseThrow();
 		assertThat(taskOf(after, "a").output()).isEqualTo(Map.of("v", 1));
 		assertThat(after.status()).isEqualTo(COMPLETED);
+	}
+
+	@Test
+	void retriesTransientFailuresWithBackoffUntilSuccess() {
+		publish("flaky-flow", task("a", "flaky"));
+
+		WorkflowExecution done = awaitTerminal(submit("flaky-flow", Map.of()));
+
+		assertThat(done.status()).isEqualTo(COMPLETED);
+		assertThat(taskOf(done, "a").attemptCount()).isEqualTo(3);
+		assertThat(executions.findAttempts(done.id()).orElseThrow()).extracting(TaskAttempt::status)
+			.containsExactly(FAILED, FAILED, SUCCEEDED);
+	}
+
+	@Test
+	void cancellingInterruptsTheRunningHandler() {
+		publish("blocking-flow", task("a", "blocking"), task("b", "echo", "a"));
+		UUID id = submit("blocking-flow", Map.of());
+		await().atMost(Duration.ofSeconds(10))
+			.until(() -> taskOf(executions.find(id).orElseThrow(), "a").status() == TaskStatus.RUNNING);
+
+		assertThat(executions.cancel(id, null).status()).isEqualTo(WorkflowStatus.CANCELLING);
+
+		WorkflowExecution done = awaitTerminal(id);
+		assertThat(done.status()).isEqualTo(WorkflowStatus.CANCELLED);
+		assertThat(taskOf(done, "a").status()).isEqualTo(TaskStatus.CANCELLED);
+		assertThat(taskOf(done, "b").status()).isEqualTo(SKIPPED);
+		assertThat(executions.findAttempts(id).orElseThrow()).singleElement()
+			.satisfies(attempt -> assertThat(attempt.errorMessage()).startsWith("InterruptedException"));
 	}
 
 	@Test
@@ -215,6 +248,25 @@ class ExecutionEngineTests {
 		TaskHandler boom() {
 			return handler("boom", context -> {
 				throw new IllegalStateException("boom");
+			});
+		}
+
+		@Bean
+		TaskHandler flaky() {
+			return handler("flaky", context -> {
+				if (context.attempt() < 3) {
+					throw new RetryableTaskException("transient failure " + context.attempt());
+				}
+				return Map.of();
+			});
+		}
+
+		/** Blocks until interrupted, standing in for a long-running call that honours cancellation. */
+		@Bean
+		TaskHandler blocking() {
+			return handler("blocking", context -> {
+				new CountDownLatch(1).await();
+				return Map.of();
 			});
 		}
 

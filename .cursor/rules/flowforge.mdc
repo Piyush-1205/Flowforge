@@ -9,8 +9,8 @@ Treat `docs/PROJECT_BLUEPRINT.md`, `docs/PHASES.md`, and `docs/adr/` as the auth
 
 ## Professional Code Shape (Non-Negotiable)
 - **Minimal files and minimal code:** Do not split work across extra types when the same feature can be clear and maintainable in fewer places (e.g. two cohesive classes, not five thin wrappers). No speculative helpers, factories, or duplicate DTOs.
-- **Standard Spring Boot layering:** `controller` → `service` → `repository` for API features; pure Java `domain` for state machines and validation; orchestration in `application`/service only. Controllers stay thin; repositories own SQL/persistence.
-- **Modular, not fragmented:** Use blueprint packages (`domain`, `application`, `persistence`, `api`, `scheduler`, `taskspi`)—not parallel `impl`/`helper`/`manager` sprawl. Abstractions only when they protect an ADR invariant, enable testing, or remove real duplication.
+- **Standard Spring Boot layering:** `controller` → `service` → `repository` for API features; pure Java `domain` for state machines and validation; orchestration in `service` only. Controllers stay thin; repositories own SQL/persistence.
+- **Modular, not fragmented:** Use the existing packages (`domain`, `service`, `repository`, `controller`, `scheduler`, `taskspi`, `handlers`)—not parallel `impl`/`helper`/`manager` sprawl. Abstractions only when they protect an ADR invariant, enable testing, or remove real duplication.
 - **Ship like a production repo:** Prefer the shorter correct solution. Avoid boilerplate-heavy, over-layered layouts that add indirection without reliability or clarity. See `docs/PROJECT_BLUEPRINT.md` §15.
 
 ## Phased Delivery Rules

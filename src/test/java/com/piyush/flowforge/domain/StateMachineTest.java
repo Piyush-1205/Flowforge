@@ -55,6 +55,17 @@ class StateMachineTest {
 	}
 
 	@Test
+	void onlyFailedWorkflowsResumeAndOnlyUnsuccessfulTasksRerun() {
+		assertThat(FAILED.resumeTarget()).isEqualTo(READY);
+		assertThat(TIMED_OUT.resumeTarget()).isEqualTo(READY);
+		assertThat(SKIPPED.resumeTarget()).isEqualTo(PENDING);
+		assertThatIllegalStateException().isThrownBy(SUCCEEDED::resumeTarget);
+		assertThatIllegalStateException().isThrownBy(CANCELLED::resumeTarget);
+		assertThat(Arrays.stream(WorkflowStatus.values()).filter(WorkflowStatus::isResumable))
+			.containsExactly(WorkflowStatus.FAILED);
+	}
+
+	@Test
 	void workflowTransitions() {
 		assertThat(WorkflowStatus.RUNNING.allowedTransitions()).containsExactlyInAnyOrder(WorkflowStatus.COMPLETED,
 				WorkflowStatus.FAILED, WorkflowStatus.TIMED_OUT, WorkflowStatus.CANCELLING);

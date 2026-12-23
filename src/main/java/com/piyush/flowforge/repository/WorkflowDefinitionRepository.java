@@ -1,4 +1,4 @@
-package com.piyush.flowforge.persistence;
+package com.piyush.flowforge.repository;
 
 import com.piyush.flowforge.domain.WorkflowDefinition;
 import org.springframework.jdbc.core.simple.JdbcClient;

@@ -1,7 +1,7 @@
 package com.piyush.flowforge;
 
-import com.piyush.flowforge.application.ExecutionService;
-import com.piyush.flowforge.application.WorkflowDefinitionService;
+import com.piyush.flowforge.service.ExecutionService;
+import com.piyush.flowforge.service.WorkflowDefinitionService;
 import com.piyush.flowforge.domain.WorkflowDefinition;
 import com.piyush.flowforge.domain.WorkflowDefinition.TaskDefinition;
 import com.piyush.flowforge.domain.WorkflowExecution;

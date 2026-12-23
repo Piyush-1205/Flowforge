@@ -1,6 +1,6 @@
-package com.piyush.flowforge.api;
+package com.piyush.flowforge.controller;
 
-import com.piyush.flowforge.application.WorkflowDefinitionService;
+import com.piyush.flowforge.service.WorkflowDefinitionService;
 import com.piyush.flowforge.domain.DagValidator.InvalidDefinitionException;
 import com.piyush.flowforge.domain.WorkflowDefinition;
 import org.springframework.dao.DuplicateKeyException;

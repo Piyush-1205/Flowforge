@@ -27,8 +27,8 @@ class ArchitectureTest {
 
 	@ArchTest
 	static final ArchRule controllersDoNotUseRepositories = noClasses().that()
-		.resideInAPackage("..api..")
+		.resideInAPackage("..controller..")
 		.should()
 		.dependOnClassesThat()
-		.resideInAPackage("..persistence..");
+		.resideInAPackage("..repository..");
 }

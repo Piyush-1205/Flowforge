@@ -32,4 +32,16 @@ public enum TaskStatus {
 			throw new IllegalStateException("Illegal task transition " + this + " -> " + next);
 		}
 	}
+
+	/**
+	 * Where a task goes when an operator resumes a FAILED workflow. This is the only way out of a terminal state and
+	 * is never used by automatic processing.
+	 */
+	public TaskStatus resumeTarget() {
+		return switch (this) {
+			case FAILED, TIMED_OUT -> READY;
+			case SKIPPED -> PENDING;
+			default -> throw new IllegalStateException("Task in " + this + " cannot be resumed");
+		};
+	}
 }

@@ -64,7 +64,9 @@ Build FlowForge **one phase at a time**. Each phase is a self-contained vertical
   - `RetryPolicy` (transient vs. permanent classification, exponential backoff with full jitter, `max_attempts`) and `TimeoutPolicy` (task & workflow deadlines).
   - Control-plane recovery sweeper: recovers unclaimed `DISPATCHED` timeouts, expired `RUNNING` leases, due `RETRY_WAIT` tasks, and timed-out workflows/tasks.
   - Cooperative cancellation (`POST /api/v1/executions/{id}/cancel` with optimistic version check; heartbeat returns `cancelRequested = true`; remaining `PENDING` tasks transition to `SKIPPED`).
-  - Operator endpoints: `GET /api/v1/tasks/failed` (DLQ view) and `POST /api/v1/executions/{id}/tasks/{taskId}/retry`.
+  - Operator endpoints: `GET /api/v1/tasks/failed` (DLQ view) and `POST /api/v1/executions/{id}/retry` (workflow-level resume of a `FAILED` execution; see blueprint §5.3).
+  - Failure classification: a handler throws `RetryableTaskException` for transient failures; any other exception is permanent. Defaults (`max_attempts=3`, task timeout 5 min, lease 30 s, backoff 1 s–1 min) are configurable and overridable per task/workflow in the definition (`maxAttempts`, `timeoutSeconds`).
+  - Known limitation: a lost lease re-queues the task immediately (no backoff), and the in-process runner can only stop handlers that honour thread interruption.
 - **Tests & Verification:**
   - Deterministic `Clock` unit & integration tests (zero `Thread.sleep`) proving: lease expiry recovery, zombie worker rejection (`409`), retry backoff & exhaustion into DLQ, non-retryable fast failure, task/workflow timeouts, and cooperative cancellation.
   - Command: `./mvnw test`

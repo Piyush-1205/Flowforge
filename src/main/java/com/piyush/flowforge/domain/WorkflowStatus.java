@@ -23,6 +23,11 @@ public enum WorkflowStatus {
 		return allowedTransitions().isEmpty();
 	}
 
+	/** Operator resume (FAILED -> RUNNING) re-runs failed and skipped tasks; no other terminal state reopens. */
+	public boolean isResumable() {
+		return this == FAILED;
+	}
+
 	public void requireTransition(WorkflowStatus next) {
 		if (!allowedTransitions().contains(next)) {
 			throw new IllegalStateException("Illegal workflow transition " + this + " -> " + next);

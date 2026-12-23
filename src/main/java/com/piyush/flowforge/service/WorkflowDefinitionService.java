@@ -1,8 +1,8 @@
-package com.piyush.flowforge.application;
+package com.piyush.flowforge.service;
 
 import com.piyush.flowforge.domain.DagValidator;
 import com.piyush.flowforge.domain.WorkflowDefinition;
-import com.piyush.flowforge.persistence.WorkflowDefinitionRepository;
+import com.piyush.flowforge.repository.WorkflowDefinitionRepository;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 

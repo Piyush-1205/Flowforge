@@ -94,6 +94,22 @@ class DagValidatorTest {
 		assertErrors(new WorkflowDefinition("wf", 1, tasks), "tasks must not exceed " + DagValidator.MAX_TASKS);
 	}
 
+	@Test
+	void validatesRetryAndTimeoutLimits() {
+		assertErrors(
+				new WorkflowDefinition("wf", 1, 0,
+						List.of(new TaskDefinition("a", "echo", null, 0, 1),
+								new TaskDefinition("b", "echo", null, DagValidator.MAX_ATTEMPTS + 1,
+										DagValidator.MAX_TASK_TIMEOUT_SECONDS + 1))),
+				"timeoutSeconds must be between 1 and " + DagValidator.MAX_WORKFLOW_TIMEOUT_SECONDS,
+				"task 'a' maxAttempts must be between 1 and " + DagValidator.MAX_ATTEMPTS,
+				"task 'b' maxAttempts must be between 1 and " + DagValidator.MAX_ATTEMPTS,
+				"task 'b' timeoutSeconds must be between 1 and " + DagValidator.MAX_TASK_TIMEOUT_SECONDS);
+		assertThatCode(() -> DagValidator.validate(new WorkflowDefinition("wf", 1, 3600,
+				List.of(new TaskDefinition("a", "echo", null, DagValidator.MAX_ATTEMPTS, 60))), HANDLERS))
+			.doesNotThrowAnyException();
+	}
+
 	private static void assertValid(TaskDefinition... tasks) {
 		assertThatCode(() -> DagValidator.validate(definition(tasks), HANDLERS)).doesNotThrowAnyException();
 	}

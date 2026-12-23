@@ -1,8 +1,9 @@
-package com.piyush.flowforge.api;
+package com.piyush.flowforge.controller;
 
-import com.piyush.flowforge.application.ExecutionService;
-import com.piyush.flowforge.application.ExecutionService.Submission;
+import com.piyush.flowforge.service.ExecutionService;
+import com.piyush.flowforge.service.ExecutionService.Submission;
 import com.piyush.flowforge.domain.WorkflowExecution;
+import com.piyush.flowforge.domain.WorkflowExecution.FailedTask;
 import com.piyush.flowforge.domain.WorkflowExecution.TaskAttempt;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -12,6 +13,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
@@ -21,10 +23,12 @@ import java.util.Map;
 import java.util.UUID;
 
 @RestController
-@RequestMapping("/api/v1/executions")
+@RequestMapping("/api/v1")
 public class ExecutionController {
 
 	private static final int MAX_IDEMPOTENCY_KEY_LENGTH = 200;
+
+	private static final int MAX_PAGE_SIZE = 100;
 
 	private final ExecutionService service;
 
@@ -32,7 +36,7 @@ public class ExecutionController {
 		this.service = service;
 	}
 
-	@PostMapping
+	@PostMapping("/executions")
 	public ResponseEntity<WorkflowExecution> submit(@RequestHeader("Idempotency-Key") String idempotencyKey,
 			@RequestBody SubmitExecutionRequest request) {
 		if (idempotencyKey.isBlank() || idempotencyKey.length() > MAX_IDEMPOTENCY_KEY_LENGTH) {
@@ -50,14 +54,50 @@ public class ExecutionController {
 			.toUri()).body(submission.execution());
 	}
 
-	@GetMapping("/{id}")
-	public WorkflowExecution get(@PathVariable UUID id) {
-		return service.find(id).orElseThrow(ExecutionController::notFound);
+	/** The ETag is the execution's version; send it back as {@code If-Match} on cancel. */
+	@GetMapping("/executions/{id}")
+	public ResponseEntity<WorkflowExecution> get(@PathVariable UUID id) {
+		WorkflowExecution execution = service.find(id).orElseThrow(ExecutionController::notFound);
+		return ResponseEntity.ok().eTag(String.valueOf(execution.version())).body(execution);
 	}
 
-	@GetMapping("/{id}/attempts")
+	@GetMapping("/executions/{id}/attempts")
 	public List<TaskAttempt> attempts(@PathVariable UUID id) {
 		return service.findAttempts(id).orElseThrow(ExecutionController::notFound);
+	}
+
+	@PostMapping("/executions/{id}/cancel")
+	public WorkflowExecution cancel(@PathVariable UUID id,
+			@RequestHeader(name = "If-Match", required = false) String ifMatch) {
+		return service.cancel(id, ifMatch == null ? null : parseVersion(ifMatch));
+	}
+
+	@PostMapping("/executions/{id}/retry")
+	public WorkflowExecution retry(@PathVariable UUID id) {
+		return service.resume(id);
+	}
+
+	@GetMapping("/tasks/failed")
+	public List<FailedTask> failedTasks(@RequestParam(required = false) String workflowName,
+			@RequestParam(defaultValue = "50") int limit, @RequestParam(defaultValue = "0") int offset) {
+		if (limit < 1 || limit > MAX_PAGE_SIZE || offset < 0) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+					"limit must be 1-" + MAX_PAGE_SIZE + " and offset must not be negative");
+		}
+		return service.findFailedTasks(workflowName, limit, offset);
+	}
+
+	private static long parseVersion(String ifMatch) {
+		String tag = ifMatch.strip();
+		if (tag.startsWith("W/")) {
+			tag = tag.substring(2);
+		}
+		try {
+			return Long.parseLong(tag.replace("\"", ""));
+		}
+		catch (NumberFormatException ex) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "If-Match must be an execution version ETag");
+		}
 	}
 
 	private static ResponseStatusException notFound() {

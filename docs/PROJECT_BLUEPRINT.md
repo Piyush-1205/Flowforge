@@ -116,6 +116,8 @@ During Phases 1–3, FlowForge stays a **single Maven module** (`com.piyush.flow
 | `api` | REST controllers, DTO validation, OpenAPI annotations, error mapping, auth filters | `application`, `domain` |
 | `worker-runtime` (Phase 4) | Kafka dispatch consumer, bounded worker pool, lease heartbeater, Control Plane HTTP client | `task-spi` only (never PostgreSQL) |
 
+> **Package names in code:** the layers above are implemented as `com.piyush.flowforge.controller` (`api`), `.service` (`application`) and `.repository` (`persistence`). Elsewhere in the docs, `api`/`application`/`persistence` refer to these same layers.
+
 ### 4.3 Resolved Architectural Decisions
 
 1. **PostgreSQL is the sole source of truth; no Redis in MVP.** PostgreSQL manages state, leases, idempotency keys, and outbox rows with transactional consistency. See `docs/adr/ADR-002-postgres-source-of-truth-and-fanin-locking.md`.
@@ -174,13 +176,15 @@ CANCEL_REQUESTED
   └─> SUCCEEDED           (worker already finished with valid fencing_token before observing cancel)
 ```
 
-Terminal task states: `SUCCEEDED`, `FAILED`, `TIMED_OUT`, `CANCELLED`, `SKIPPED`.
+Terminal task states: `SUCCEEDED`, `FAILED`, `TIMED_OUT`, `CANCELLED`, `SKIPPED`. The only exit from a terminal state is an explicit operator resume (`TaskStatus.resumeTarget()`: `FAILED`/`TIMED_OUT -> READY`, `SKIPPED -> PENDING`), never automatic processing.
 
 ### 5.3 Workflow State Machine
 
 States: `RUNNING -> COMPLETED | FAILED | TIMED_OUT | CANCELLING -> CANCELLED`, enforced by the `WorkflowStatus` enum. There is no `CREATED` state: the execution row, its task rows and the root tasks' `READY` status commit in one transaction, so an execution is never observable before it is runnable.
 
-- **MVP Failure Policy (Fail-Fast):** When any task enters terminal `FAILED` or `TIMED_OUT`, all not-yet-started (`PENDING`/`READY`) tasks transition to `SKIPPED`, already-`DISPATCHED`/`RUNNING` tasks are allowed to finish (cooperative `CANCEL_REQUESTED` arrives in Phase 3), and once all tasks are terminal the workflow transitions to `FAILED`.
+- **MVP Failure Policy (Fail-Fast):** When any task enters terminal `FAILED` or `TIMED_OUT`, all not-yet-started (`PENDING`/`READY`) tasks transition to `SKIPPED`, already-`DISPATCHED`/`RUNNING`/`RETRY_WAIT` tasks are allowed to finish, and once all tasks are terminal the workflow transitions to `FAILED`.
+- **Cancellation and workflow timeout:** `PENDING` tasks become `SKIPPED`; `READY`/`DISPATCHED`/`RETRY_WAIT` become `CANCELLED`; `RUNNING` becomes `CANCEL_REQUESTED` and ends `CANCELLED` (or `SUCCEEDED`) when the worker reports back or its lease or deadline expires. A cancelled workflow ends `CANCELLED` once every task is terminal.
+- **Operator resume:** `POST /executions/{id}/retry` reopens a `FAILED` workflow: `FAILED`/`TIMED_OUT` tasks return to `READY` with one extra attempt, `SKIPPED` tasks return to `PENDING`, and the workflow timeout restarts. Retry is workflow-level because a single task cannot be re-run inside a terminal workflow without also reopening the workflow and its skipped dependents.
 
 ### 5.4 DAG & Data Passing Rules
 
@@ -227,10 +231,10 @@ States: `RUNNING -> COMPLETED | FAILED | TIMED_OUT | CANCELLING -> CANCELLED`, e
 | `/api/v1/executions` | `POST` | Submit workflow execution | Requires `Idempotency-Key` header (`200` replay / `409` payload conflict) |
 | `/api/v1/executions/{id}` | `GET` | Get execution status & task states | Includes task statuses, outputs, and workflow status |
 | `/api/v1/executions/{id}/attempts` | `GET` | Get full task attempt diagnostic history | Paginated; redacted sensitive fields |
-| `/api/v1/executions/{id}/cancel` | `POST` | Request workflow cancellation | Optimistic version check (`If-Match` / `version`) |
-| `/api/v1/executions/{id}/tasks/{taskId}/retry` | `POST` | Operator manual retry of `FAILED`/`TIMED_OUT` task | Audited; resets attempts per policy |
-| `/api/v1/tasks/failed` | `GET` | List exhausted / DLQ tasks for inspection | Paginated & filterable by workflow/handler |
-| `/api/v1/worker/tasks/{taskExecutionId}/claim` | `POST` | Worker claims task lease | Scoped worker auth; returns `fencingToken` & `leaseExpiresAt` |
+| `/api/v1/executions/{id}/cancel` | `POST` | Request workflow cancellation | Optional `If-Match` with the execution `version` (the `GET` ETag), `412` on mismatch; idempotent |
+| `/api/v1/executions/{id}/retry` | `POST` | Operator resume of a `FAILED` workflow | Re-runs failed/timed-out tasks with one extra attempt and their skipped dependents; `409` unless `FAILED` |
+| `/api/v1/tasks/failed` | `GET` | List exhausted / DLQ tasks for inspection | Paginated (`limit` ≤ 100, `offset`) & filterable by `workflowName` |
+| `/api/v1/worker/tasks/{taskExecutionId}/claim` | `POST` | Worker claims task lease | Scoped worker auth; returns `fencingToken`, attempt `deadline` and task inputs; `409 TASK_NOT_CLAIMABLE` |
 | `/api/v1/worker/tasks/{taskExecutionId}/heartbeat` | `POST` | Worker renews lease | Requires `fencingToken`; returns `cancelRequested` flag |
 | `/api/v1/worker/tasks/{taskExecutionId}/complete` | `POST` | Worker reports success + output JSON | Rejects stale `fencingToken` (`409`) |
 | `/api/v1/worker/tasks/{taskExecutionId}/fail` | `POST` | Worker reports failure + retryable flag | Rejects stale `fencingToken` (`409`) |

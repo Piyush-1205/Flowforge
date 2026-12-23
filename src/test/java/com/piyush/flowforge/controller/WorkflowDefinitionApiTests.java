@@ -1,4 +1,4 @@
-package com.piyush.flowforge.api;
+package com.piyush.flowforge.controller;
 
 import com.piyush.flowforge.TestcontainersConfiguration;
 import org.junit.jupiter.api.Test;

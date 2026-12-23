@@ -11,8 +11,10 @@ public interface TaskHandler {
 	String handlerType();
 
 	/**
+	 * Cancellation is cooperative: the executing thread is interrupted when the task is cancelled or its lease is lost.
 	 * @return output made available to dependent tasks; must serialize to at most 64 KB of JSON
-	 * @throws Exception any failure marks the task failed
+	 * @throws RetryableTaskException for transient failures that should be retried with backoff
+	 * @throws Exception any other failure fails the task permanently
 	 */
 	Map<String, Object> execute(TaskContext context) throws Exception;
 }

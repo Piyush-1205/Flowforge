@@ -21,6 +21,12 @@ public final class DagValidator {
 
 	public static final int MAX_TASKS = 500;
 
+	public static final int MAX_ATTEMPTS = 10;
+
+	public static final int MAX_TASK_TIMEOUT_SECONDS = 86_400;
+
+	public static final int MAX_WORKFLOW_TIMEOUT_SECONDS = 7 * 86_400;
+
 	private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,99}");
 
 	private DagValidator() {
@@ -40,6 +46,9 @@ public final class DagValidator {
 		if (definition.tasks().size() > MAX_TASKS) {
 			errors.add("tasks must not exceed " + MAX_TASKS);
 		}
+		if (outOfRange(definition.timeoutSeconds(), MAX_WORKFLOW_TIMEOUT_SECONDS)) {
+			errors.add("timeoutSeconds must be between 1 and " + MAX_WORKFLOW_TIMEOUT_SECONDS);
+		}
 
 		Map<String, TaskDefinition> tasksByKey = new LinkedHashMap<>();
 		for (TaskDefinition task : definition.tasks()) {
@@ -52,6 +61,12 @@ public final class DagValidator {
 			}
 			if (task.handlerType() == null || !allowedHandlerTypes.contains(task.handlerType())) {
 				errors.add("task '" + task.key() + "' uses unregistered handlerType '" + task.handlerType() + "'");
+			}
+			if (outOfRange(task.maxAttempts(), MAX_ATTEMPTS)) {
+				errors.add("task '" + task.key() + "' maxAttempts must be between 1 and " + MAX_ATTEMPTS);
+			}
+			if (outOfRange(task.timeoutSeconds(), MAX_TASK_TIMEOUT_SECONDS)) {
+				errors.add("task '" + task.key() + "' timeoutSeconds must be between 1 and " + MAX_TASK_TIMEOUT_SECONDS);
 			}
 		}
 
@@ -81,6 +96,10 @@ public final class DagValidator {
 		if (!errors.isEmpty()) {
 			throw new InvalidDefinitionException(errors);
 		}
+	}
+
+	private static boolean outOfRange(Integer optionalValue, int max) {
+		return optionalValue != null && (optionalValue < 1 || optionalValue > max);
 	}
 
 	private static Set<String> tasksNotTopologicallySortable(Map<String, TaskDefinition> tasksByKey) {

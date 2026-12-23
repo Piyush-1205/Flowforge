@@ -1,0 +1,570 @@
+package com.piyush.flowforge.repository;
+
+import com.piyush.flowforge.domain.TaskStatus;
+import com.piyush.flowforge.domain.WorkflowDefinition.TaskDefinition;
+import com.piyush.flowforge.domain.WorkflowExecution;
+import com.piyush.flowforge.domain.WorkflowExecution.FailedTask;
+import com.piyush.flowforge.domain.WorkflowExecution.TaskAttempt;
+import com.piyush.flowforge.domain.WorkflowExecution.TaskExecution;
+import com.piyush.flowforge.domain.WorkflowStatus;
+import com.piyush.flowforge.taskspi.TaskContext;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.sql.Types;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+
+/**
+ * All SQL for workflow executions, task executions and task attempts. Every status update is a conditional
+ * {@code UPDATE ... WHERE status = :expected}, checked against the domain state machines first. Decision times
+ * ({@code now}, leases, deadlines, retry times) are passed in from the application {@code Clock}; database
+ * {@code now()} is used only for audit timestamps.
+ */
+@Repository
+public class ExecutionRepository {
+
+	// ponytail: single caller until Phase 6 adds authentication; then the caller id becomes a parameter.
+	private static final String CALLER_ID = "anonymous";
+
+	private static final TypeReference<Map<String, Object>> JSON_OBJECT = new TypeReference<>() {
+	};
+
+	private static final TypeReference<List<String>> JSON_STRING_ARRAY = new TypeReference<>() {
+	};
+
+	private static final List<String> TERMINAL_TASK_STATUSES = Arrays.stream(TaskStatus.values())
+		.filter(TaskStatus::isTerminal)
+		.map(Enum::name)
+		.toList();
+
+	private final JdbcClient jdbc;
+
+	private final JsonMapper jsonMapper;
+
+	public ExecutionRepository(JdbcClient jdbc, JsonMapper jsonMapper) {
+		this.jdbc = jdbc;
+		this.jsonMapper = jsonMapper;
+	}
+
+	public record WorkflowState(WorkflowStatus status, long version, Instant timeoutAt) {
+	}
+
+	public record TaskState(UUID executionId, TaskStatus status, int attemptCount, int maxAttempts, Long fencingToken,
+			Instant leaseExpiresAt, Instant deadlineAt, Instant nextAttemptAt) {
+	}
+
+	// ---------------------------------------------------------------- creation and queries
+
+	/**
+	 * @return the new execution id, or empty if the idempotency key is already taken (including by a concurrent
+	 * transaction, which this insert waits for)
+	 */
+	public Optional<UUID> insertExecution(String workflowName, int version, String idempotencyKey, String inputHash,
+			String inputJson, Integer timeoutSeconds, Instant now) {
+		return jdbc.sql("""
+				INSERT INTO workflow_executions
+				    (workflow_name, workflow_version, status, caller_id, idempotency_key, input_hash, input_json,
+				     timeout_seconds, timeout_at)
+				VALUES (:name, :version, :status, :caller, :key, :hash, CAST(:input AS jsonb), :timeoutSeconds,
+				        CAST(:now AS timestamptz) + :timeoutSeconds * interval '1 second')
+				ON CONFLICT ON CONSTRAINT uq_workflow_executions_idempotency DO NOTHING
+				RETURNING id
+				""")
+			.param("name", workflowName)
+			.param("version", version)
+			.param("status", WorkflowStatus.RUNNING.name())
+			.param("caller", CALLER_ID)
+			.param("key", idempotencyKey)
+			.param("hash", inputHash)
+			.param("input", inputJson)
+			.param("timeoutSeconds", timeoutSeconds, Types.INTEGER)
+			.param("now", timestamp(now))
+			.query(UUID.class)
+			.optional();
+	}
+
+	public Optional<UUID> findReplay(String workflowName, String idempotencyKey, String inputHash) {
+		return jdbc.sql("""
+				SELECT id FROM workflow_executions
+				WHERE caller_id = :caller AND workflow_name = :name AND idempotency_key = :key AND input_hash = :hash
+				""")
+			.param("caller", CALLER_ID)
+			.param("name", workflowName)
+			.param("key", idempotencyKey)
+			.param("hash", inputHash)
+			.query(UUID.class)
+			.optional();
+	}
+
+	/** Root tasks are inserted READY so they are dispatchable as soon as the creating transaction commits. */
+	public void insertTasks(UUID executionId, List<TaskDefinition> tasks, int defaultMaxAttempts,
+			int defaultTimeoutSeconds) {
+		for (TaskDefinition task : tasks) {
+			jdbc.sql("""
+					INSERT INTO task_executions
+					    (workflow_execution_id, task_key, handler_type, depends_on, status, max_attempts, timeout_seconds)
+					VALUES (:executionId, :key, :handlerType, CAST(:dependsOn AS jsonb), :status, :maxAttempts, :timeout)
+					""")
+				.param("executionId", executionId)
+				.param("key", task.key())
+				.param("handlerType", task.handlerType())
+				.param("dependsOn", jsonMapper.writeValueAsString(task.dependsOn()))
+				.param("status", (task.dependsOn().isEmpty() ? TaskStatus.READY : TaskStatus.PENDING).name())
+				.param("maxAttempts", task.maxAttempts() == null ? defaultMaxAttempts : task.maxAttempts())
+				.param("timeout", task.timeoutSeconds() == null ? defaultTimeoutSeconds : task.timeoutSeconds())
+				.update();
+		}
+	}
+
+	public Optional<WorkflowExecution> find(UUID executionId) {
+		List<TaskExecution> tasks = jdbc.sql("""
+				SELECT id, task_key, handler_type, depends_on::text, status, attempt_count, max_attempts,
+				       next_attempt_at, output_json::text
+				FROM task_executions WHERE workflow_execution_id = :executionId ORDER BY task_key
+				""")
+			.param("executionId", executionId)
+			.query((rs, rowNum) -> new TaskExecution(rs.getObject("id", UUID.class), rs.getString("task_key"),
+					rs.getString("handler_type"), jsonMapper.readValue(rs.getString("depends_on"), JSON_STRING_ARRAY),
+					TaskStatus.valueOf(rs.getString("status")), rs.getInt("attempt_count"), rs.getInt("max_attempts"),
+					instant(rs, "next_attempt_at"), readObject(rs.getString("output_json"))))
+			.list();
+
+		return jdbc.sql("""
+				SELECT id, workflow_name, workflow_version, status, version, input_json::text, timeout_at,
+				       created_at, updated_at
+				FROM workflow_executions WHERE id = :executionId
+				""")
+			.param("executionId", executionId)
+			.query((rs, rowNum) -> new WorkflowExecution(rs.getObject("id", UUID.class), rs.getString("workflow_name"),
+					rs.getInt("workflow_version"), WorkflowStatus.valueOf(rs.getString("status")),
+					rs.getLong("version"), readObject(rs.getString("input_json")), instant(rs, "timeout_at"),
+					instant(rs, "created_at"), instant(rs, "updated_at"), tasks))
+			.optional();
+	}
+
+	public boolean exists(UUID executionId) {
+		return jdbc.sql("SELECT EXISTS (SELECT 1 FROM workflow_executions WHERE id = :executionId)")
+			.param("executionId", executionId)
+			.query(Boolean.class)
+			.single();
+	}
+
+	public List<TaskAttempt> findAttempts(UUID executionId) {
+		return jdbc.sql("""
+				SELECT t.task_key, a.attempt_number, a.status, a.worker_id, a.started_at, a.finished_at,
+				       a.retryable, a.error_message
+				FROM task_attempts a JOIN task_executions t ON t.id = a.task_execution_id
+				WHERE t.workflow_execution_id = :executionId
+				ORDER BY a.started_at, t.task_key, a.attempt_number
+				""")
+			.param("executionId", executionId)
+			.query((rs, rowNum) -> new TaskAttempt(rs.getString("task_key"), rs.getInt("attempt_number"),
+					TaskStatus.valueOf(rs.getString("status")), rs.getString("worker_id"), instant(rs, "started_at"),
+					instant(rs, "finished_at"), rs.getObject("retryable", Boolean.class),
+					rs.getString("error_message")))
+			.list();
+	}
+
+	public List<FailedTask> findFailedTasks(String workflowName, int limit, int offset) {
+		return jdbc.sql("""
+				SELECT w.id AS execution_id, w.workflow_name, t.id AS task_id, t.task_key, t.handler_type, t.status,
+				       t.attempt_count, t.updated_at,
+				       (SELECT a.error_message FROM task_attempts a WHERE a.task_execution_id = t.id
+				        ORDER BY a.attempt_number DESC LIMIT 1) AS last_error
+				FROM task_executions t JOIN workflow_executions w ON w.id = t.workflow_execution_id
+				WHERE t.status IN ('FAILED', 'TIMED_OUT')
+				  AND (CAST(:workflowName AS varchar) IS NULL OR w.workflow_name = :workflowName)
+				ORDER BY t.updated_at DESC, t.id
+				LIMIT :limit OFFSET :offset
+				""")
+			.param("workflowName", workflowName, Types.VARCHAR)
+			.param("limit", limit)
+			.param("offset", offset)
+			.query((rs, rowNum) -> new FailedTask(rs.getObject("execution_id", UUID.class),
+					rs.getString("workflow_name"), rs.getObject("task_id", UUID.class), rs.getString("task_key"),
+					rs.getString("handler_type"), TaskStatus.valueOf(rs.getString("status")),
+					rs.getInt("attempt_count"), rs.getString("last_error"), instant(rs, "updated_at")))
+			.list();
+	}
+
+	// ---------------------------------------------------------------- dispatch, claim and heartbeat
+
+	/**
+	 * SKIP LOCKED lets concurrent dispatchers claim disjoint sets of READY tasks without blocking each other. A task
+	 * not claimed by {@code claimDeadline} is returned to READY by the sweeper.
+	 */
+	public List<UUID> dispatchReadyTasks(int limit, Instant claimDeadline) {
+		TaskStatus.READY.requireTransition(TaskStatus.DISPATCHED);
+		return jdbc.sql("""
+				UPDATE task_executions SET status = 'DISPATCHED', lease_expires_at = :claimDeadline, updated_at = now()
+				WHERE id IN (
+				    SELECT id FROM task_executions WHERE status = 'READY'
+				    ORDER BY updated_at LIMIT :limit FOR UPDATE SKIP LOCKED)
+				RETURNING id
+				""")
+			.param("claimDeadline", timestamp(claimDeadline))
+			.param("limit", limit)
+			.query(UUID.class)
+			.list();
+	}
+
+	/**
+	 * Starts a new attempt with a fresh, strictly increasing fencing token and a lease. Empty if the task is no longer
+	 * DISPATCHED (another worker claimed it, or it was cancelled or re-queued).
+	 */
+	public Optional<TaskContext> claim(UUID taskId, String workerId, Instant now, Instant leaseExpiresAt) {
+		TaskStatus.DISPATCHED.requireTransition(TaskStatus.RUNNING);
+		record Claimed(UUID executionId, String taskKey, String handlerType, int attempt, long fencingToken,
+				Instant deadline) {
+		}
+		Optional<Claimed> claimed = jdbc.sql("""
+				UPDATE task_executions
+				SET status = 'RUNNING', attempt_count = attempt_count + 1,
+				    active_fencing_token = nextval('task_fencing_token_seq'),
+				    lease_expires_at = :leaseExpiresAt,
+				    deadline_at = CAST(:now AS timestamptz) + timeout_seconds * interval '1 second',
+				    updated_at = now()
+				WHERE id = :taskId AND status = 'DISPATCHED'
+				RETURNING workflow_execution_id, task_key, handler_type, attempt_count, active_fencing_token, deadline_at
+				""")
+			.param("taskId", taskId)
+			.param("now", timestamp(now))
+			.param("leaseExpiresAt", timestamp(leaseExpiresAt))
+			.query((rs, rowNum) -> new Claimed(rs.getObject("workflow_execution_id", UUID.class),
+					rs.getString("task_key"), rs.getString("handler_type"), rs.getInt("attempt_count"),
+					rs.getLong("active_fencing_token"), instant(rs, "deadline_at")))
+			.optional();
+
+		return claimed.map(attempt -> {
+			jdbc.sql("""
+					INSERT INTO task_attempts (task_execution_id, attempt_number, fencing_token, status, worker_id)
+					VALUES (:taskId, :attempt, :token, 'RUNNING', :workerId)
+					""")
+				.param("taskId", taskId)
+				.param("attempt", attempt.attempt())
+				.param("token", attempt.fencingToken())
+				.param("workerId", workerId)
+				.update();
+
+			Map<String, Object> workflowInput = readObject(
+					jdbc.sql("SELECT input_json::text FROM workflow_executions WHERE id = :executionId")
+						.param("executionId", attempt.executionId())
+						.query(String.class)
+						.single());
+
+			Map<String, Map<String, Object>> dependencyOutputs = new LinkedHashMap<>();
+			jdbc.sql("""
+					SELECT d.task_key, d.output_json::text
+					FROM task_executions t
+					JOIN task_executions d
+					  ON d.workflow_execution_id = t.workflow_execution_id AND t.depends_on @> to_jsonb(d.task_key)
+					WHERE t.id = :taskId ORDER BY d.task_key
+					""")
+				.param("taskId", taskId)
+				.query(rs -> {
+					dependencyOutputs.put(rs.getString("task_key"), readObject(rs.getString("output_json")));
+				});
+
+			return new TaskContext(attempt.executionId(), taskId, attempt.taskKey(), attempt.handlerType(),
+					attempt.attempt(), attempt.fencingToken(), attempt.deadline(), workflowInput, dependencyOutputs);
+		});
+	}
+
+	/** @return the task's status if the token still owns it; empty if the token is stale */
+	public Optional<TaskStatus> renewLease(UUID taskId, long fencingToken, Instant leaseExpiresAt) {
+		return jdbc.sql("""
+				UPDATE task_executions SET lease_expires_at = :leaseExpiresAt
+				WHERE id = :taskId AND active_fencing_token = :token AND status IN ('RUNNING', 'CANCEL_REQUESTED')
+				RETURNING status
+				""")
+			.param("leaseExpiresAt", timestamp(leaseExpiresAt))
+			.param("taskId", taskId)
+			.param("token", fencingToken)
+			.query((rs, rowNum) -> TaskStatus.valueOf(rs.getString("status")))
+			.optional();
+	}
+
+	// ---------------------------------------------------------------- locking and task transitions
+
+	/**
+	 * Locks the parent workflow row, then the task row (always in that order). Every status change of a claimed task
+	 * happens under these locks, serializing it with fan-in evaluation, cancellation, heartbeats and the sweeper.
+	 */
+	public Optional<TaskState> lockTask(UUID taskId) {
+		Optional<UUID> executionId = jdbc.sql("""
+				SELECT w.id FROM workflow_executions w
+				JOIN task_executions t ON t.workflow_execution_id = w.id
+				WHERE t.id = :taskId
+				FOR UPDATE OF w
+				""")
+			.param("taskId", taskId)
+			.query(UUID.class)
+			.optional();
+		if (executionId.isEmpty()) {
+			return Optional.empty();
+		}
+		return jdbc.sql("""
+				SELECT workflow_execution_id, status, attempt_count, max_attempts, active_fencing_token,
+				       lease_expires_at, deadline_at, next_attempt_at
+				FROM task_executions WHERE id = :taskId
+				FOR UPDATE
+				""")
+			.param("taskId", taskId)
+			.query((rs, rowNum) -> new TaskState(rs.getObject("workflow_execution_id", UUID.class),
+					TaskStatus.valueOf(rs.getString("status")), rs.getInt("attempt_count"), rs.getInt("max_attempts"),
+					rs.getObject("active_fencing_token", Long.class), instant(rs, "lease_expires_at"),
+					instant(rs, "deadline_at"), instant(rs, "next_attempt_at")))
+			.optional();
+	}
+
+	/**
+	 * Ends the current attempt. Only the holder of the active fencing token can do this, so a stale (zombie) worker
+	 * never changes state.
+	 * @return false if the token is stale or the task is no longer in {@code from}
+	 */
+	public boolean finishAttempt(UUID taskId, long fencingToken, TaskStatus from, TaskStatus outcome,
+			String outputJson, String errorMessage, Boolean retryable, Instant nextAttemptAt) {
+		from.requireTransition(outcome);
+		int updated = jdbc.sql("""
+				UPDATE task_executions
+				SET status = :outcome, output_json = CAST(:output AS jsonb), next_attempt_at = :nextAttemptAt,
+				    lease_expires_at = NULL, deadline_at = NULL, updated_at = now()
+				WHERE id = :taskId AND status = :from AND active_fencing_token = :token
+				""")
+			.param("outcome", outcome.name())
+			.param("output", outputJson, Types.VARCHAR)
+			.param("nextAttemptAt", timestamp(nextAttemptAt), Types.TIMESTAMP_WITH_TIMEZONE)
+			.param("taskId", taskId)
+			.param("from", from.name())
+			.param("token", fencingToken)
+			.update();
+		if (updated == 0) {
+			return false;
+		}
+		TaskStatus attemptStatus = switch (outcome) {
+			case SUCCEEDED, TIMED_OUT, CANCELLED -> outcome;
+			default -> TaskStatus.FAILED;
+		};
+		jdbc.sql("""
+				UPDATE task_attempts SET status = :status, finished_at = now(), error_message = :error,
+				                         retryable = :retryable
+				WHERE fencing_token = :token
+				""")
+			.param("status", attemptStatus.name())
+			.param("error", errorMessage, Types.VARCHAR)
+			.param("retryable", retryable, Types.BOOLEAN)
+			.param("token", fencingToken)
+			.update();
+		return true;
+	}
+
+	/** Status-only transition for tasks without an active attempt (DISPATCHED or RETRY_WAIT back to READY). */
+	public boolean transition(UUID taskId, TaskStatus from, TaskStatus to) {
+		from.requireTransition(to);
+		return jdbc.sql("""
+				UPDATE task_executions
+				SET status = :to, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = now()
+				WHERE id = :taskId AND status = :from
+				""")
+			.param("to", to.name())
+			.param("taskId", taskId)
+			.param("from", from.name())
+			.update() == 1;
+	}
+
+	public void promoteUnblockedTasks(UUID executionId) {
+		TaskStatus.PENDING.requireTransition(TaskStatus.READY);
+		jdbc.sql("""
+				UPDATE task_executions t SET status = 'READY', updated_at = now()
+				WHERE t.workflow_execution_id = :executionId AND t.status = 'PENDING'
+				  AND NOT EXISTS (
+				      SELECT 1 FROM task_executions d
+				      WHERE d.workflow_execution_id = t.workflow_execution_id
+				        AND t.depends_on @> to_jsonb(d.task_key)
+				        AND d.status <> 'SUCCEEDED')
+				""")
+			.param("executionId", executionId)
+			.update();
+	}
+
+	/**
+	 * Fail-fast: tasks that have not started are skipped; DISPATCHED, RUNNING and RETRY_WAIT tasks are allowed to
+	 * finish.
+	 */
+	public void skipUnstartedTasks(UUID executionId) {
+		TaskStatus.PENDING.requireTransition(TaskStatus.SKIPPED);
+		TaskStatus.READY.requireTransition(TaskStatus.SKIPPED);
+		jdbc.sql("""
+				UPDATE task_executions SET status = 'SKIPPED', updated_at = now()
+				WHERE workflow_execution_id = :executionId AND status IN ('PENDING', 'READY')
+				""")
+			.param("executionId", executionId)
+			.update();
+	}
+
+	/**
+	 * Cancellation and workflow timeout: unstarted work is skipped or cancelled; RUNNING tasks become
+	 * CANCEL_REQUESTED and keep their lease, so the worker can finish or the sweeper can cancel them on expiry.
+	 */
+	public void stopUnfinishedTasks(UUID executionId) {
+		TaskStatus.PENDING.requireTransition(TaskStatus.SKIPPED);
+		TaskStatus.READY.requireTransition(TaskStatus.CANCELLED);
+		TaskStatus.DISPATCHED.requireTransition(TaskStatus.CANCELLED);
+		TaskStatus.RETRY_WAIT.requireTransition(TaskStatus.CANCELLED);
+		TaskStatus.RUNNING.requireTransition(TaskStatus.CANCEL_REQUESTED);
+		jdbc.sql("""
+				UPDATE task_executions
+				SET status = CASE status WHEN 'PENDING' THEN 'SKIPPED'
+				                         WHEN 'RUNNING' THEN 'CANCEL_REQUESTED'
+				                         ELSE 'CANCELLED' END,
+				    lease_expires_at = CASE WHEN status = 'RUNNING' THEN lease_expires_at END,
+				    next_attempt_at = NULL,
+				    updated_at = now()
+				WHERE workflow_execution_id = :executionId
+				  AND status IN ('PENDING', 'READY', 'DISPATCHED', 'RETRY_WAIT', 'RUNNING')
+				""")
+			.param("executionId", executionId)
+			.update();
+	}
+
+	/**
+	 * Operator resume: failed and timed-out tasks get one more attempt, skipped tasks return to PENDING, and
+	 * {@link #promoteUnblockedTasks} then makes runnable whatever has all dependencies satisfied.
+	 */
+	public void resumeFailedTasks(UUID executionId) {
+		TaskStatus.FAILED.resumeTarget();
+		TaskStatus.TIMED_OUT.resumeTarget();
+		TaskStatus.SKIPPED.resumeTarget();
+		jdbc.sql("""
+				UPDATE task_executions
+				SET status = CASE WHEN status = 'SKIPPED' THEN 'PENDING' ELSE 'READY' END,
+				    max_attempts = CASE WHEN status = 'SKIPPED' THEN max_attempts ELSE attempt_count + 1 END,
+				    output_json = NULL,
+				    updated_at = now()
+				WHERE workflow_execution_id = :executionId AND status IN ('FAILED', 'TIMED_OUT', 'SKIPPED')
+				""")
+			.param("executionId", executionId)
+			.update();
+	}
+
+	// ---------------------------------------------------------------- workflow transitions
+
+	public Optional<WorkflowState> lockWorkflow(UUID executionId) {
+		return jdbc.sql("SELECT status, version, timeout_at FROM workflow_executions WHERE id = :executionId FOR UPDATE")
+			.param("executionId", executionId)
+			.query((rs, rowNum) -> new WorkflowState(WorkflowStatus.valueOf(rs.getString("status")),
+					rs.getLong("version"), instant(rs, "timeout_at")))
+			.optional();
+	}
+
+	public boolean transitionWorkflow(UUID executionId, WorkflowStatus from, WorkflowStatus to) {
+		from.requireTransition(to);
+		return jdbc.sql("""
+				UPDATE workflow_executions SET status = :to, version = version + 1, updated_at = now()
+				WHERE id = :executionId AND status = :from
+				""")
+			.param("to", to.name())
+			.param("executionId", executionId)
+			.param("from", from.name())
+			.update() == 1;
+	}
+
+	/** FAILED -> RUNNING; the workflow timeout restarts from {@code now} with its original length. */
+	public boolean resumeWorkflow(UUID executionId, Instant now) {
+		if (!WorkflowStatus.FAILED.isResumable()) {
+			throw new IllegalStateException("FAILED workflows must be resumable");
+		}
+		return jdbc.sql("""
+				UPDATE workflow_executions
+				SET status = 'RUNNING', version = version + 1, updated_at = now(),
+				    timeout_at = CAST(:now AS timestamptz) + timeout_seconds * interval '1 second'
+				WHERE id = :executionId AND status = 'FAILED'
+				""")
+			.param("now", timestamp(now))
+			.param("executionId", executionId)
+			.update() == 1;
+	}
+
+	/** RUNNING ends COMPLETED or FAILED, CANCELLING ends CANCELLED, once every task is terminal. */
+	public void finishWorkflowIfAllTasksTerminal(UUID executionId) {
+		record Counts(long open, long unsuccessful) {
+		}
+		Counts counts = jdbc.sql("""
+				SELECT count(*) FILTER (WHERE status NOT IN (:terminal)) AS open_tasks,
+				       count(*) FILTER (WHERE status <> 'SUCCEEDED') AS unsuccessful_tasks
+				FROM task_executions WHERE workflow_execution_id = :executionId
+				""")
+			.param("terminal", TERMINAL_TASK_STATUSES)
+			.param("executionId", executionId)
+			.query((rs, rowNum) -> new Counts(rs.getLong("open_tasks"), rs.getLong("unsuccessful_tasks")))
+			.single();
+		if (counts.open() > 0) {
+			return;
+		}
+		WorkflowStatus current = jdbc.sql("SELECT status FROM workflow_executions WHERE id = :executionId")
+			.param("executionId", executionId)
+			.query((rs, rowNum) -> WorkflowStatus.valueOf(rs.getString("status")))
+			.single();
+		WorkflowStatus outcome = switch (current) {
+			case RUNNING -> counts.unsuccessful() == 0 ? WorkflowStatus.COMPLETED : WorkflowStatus.FAILED;
+			case CANCELLING -> WorkflowStatus.CANCELLED;
+			default -> null;
+		};
+		if (outcome != null) {
+			transitionWorkflow(executionId, current, outcome);
+		}
+	}
+
+	// ---------------------------------------------------------------- sweeper candidates
+
+	/** Tasks with an expired claim window, lease or deadline, or a retry that is due. */
+	public List<UUID> findDueTasks(Instant now, int limit) {
+		return jdbc.sql("""
+				SELECT id FROM task_executions
+				WHERE (status IN ('DISPATCHED', 'RUNNING', 'CANCEL_REQUESTED') AND lease_expires_at <= :now)
+				   OR (status IN ('RUNNING', 'CANCEL_REQUESTED') AND deadline_at <= :now)
+				   OR (status = 'RETRY_WAIT' AND next_attempt_at <= :now)
+				LIMIT :limit
+				""")
+			.param("now", timestamp(now))
+			.param("limit", limit)
+			.query(UUID.class)
+			.list();
+	}
+
+	public List<UUID> findTimedOutWorkflows(Instant now, int limit) {
+		return jdbc.sql("SELECT id FROM workflow_executions WHERE status = 'RUNNING' AND timeout_at <= :now LIMIT :limit")
+			.param("now", timestamp(now))
+			.param("limit", limit)
+			.query(UUID.class)
+			.list();
+	}
+
+	// ---------------------------------------------------------------- helpers
+
+	private Map<String, Object> readObject(String json) {
+		return json == null ? null : jsonMapper.readValue(json, JSON_OBJECT);
+	}
+
+	private static OffsetDateTime timestamp(Instant instant) {
+		return instant == null ? null : instant.atOffset(ZoneOffset.UTC);
+	}
+
+	private static Instant instant(ResultSet rs, String column) throws SQLException {
+		Timestamp timestamp = rs.getTimestamp(column);
+		return timestamp == null ? null : timestamp.toInstant();
+	}
+}
