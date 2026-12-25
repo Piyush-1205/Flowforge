@@ -104,7 +104,7 @@ Build FlowForge **one phase at a time**. Each phase is a self-contained vertical
 
 - **Goal:** Produce reproducible, automated proof that FlowForge preserves every reliability invariant under real failures.
 - **Deliverables:**
-  - Dedicated Testcontainers chaos test suite (`tests/e2e` or `control-plane` chaos profile) covering 5 mandatory scenarios:
+  - Dedicated Testcontainers chaos test suite (`ChaosTests` in `control-plane`, JUnit tag `chaos`, enabled by the `chaos` Maven profile) covering 5 mandatory scenarios:
     1. **Duplicate Kafka delivery:** Deliver the same `TASK_DISPATCHED` event multiple times -> exactly one claim succeeds; zero duplicate transitions.
     2. **Worker crash mid-task:** Kill/freeze worker after claim -> sweeper recovers task after lease expiry -> second worker completes workflow.
     3. **Zombie worker (network partition):** Worker 1 stalls past lease expiry, Worker 2 claims (`fencing_token = 2`) and completes -> Worker 1 wakes up and posts completion (`fencing_token = 1`) -> rejected with `409`; final output remains Worker 2's.
@@ -112,7 +112,8 @@ Build FlowForge **one phase at a time**. Each phase is a self-contained vertical
     5. **Control plane restart:** Restart control plane mid-workflow -> sweeper and outbox resume without losing tasks.
   - `docs/FAILURE_INJECTION_REPORT.md` summarizing each scenario, expected invariant, and observed test evidence.
 - **Tests & Verification:**
-  - Command: `./mvnw verify -Pchaos`
+  - Command: `./mvnw verify -Pchaos` (the default `./mvnw verify` skips the `chaos` tag).
+  - Worker shutdown grace is configurable (`flowforge.worker.shutdown-grace`, default 30s) so a test can kill a worker without draining it.
 - **Suggested GitHub Commit:** `test(chaos): add failure-injection suite and reliability verification report`
 
 ---

@@ -10,6 +10,11 @@
 	</parent>
 	<artifactId>control-plane</artifactId>
 
+	<properties>
+		<!-- The failure-injection suite (ChaosTests) is slow; run it with -Pchaos. -->
+		<flowforge.excluded-test-groups>chaos</flowforge.excluded-test-groups>
+	</properties>
+
 	<dependencies>
 		<dependency>
 			<groupId>com.piyush</groupId>
@@ -95,7 +100,23 @@
 				<groupId>org.springframework.boot</groupId>
 				<artifactId>spring-boot-maven-plugin</artifactId>
 			</plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-surefire-plugin</artifactId>
+				<configuration>
+					<excludedGroups>${flowforge.excluded-test-groups}</excludedGroups>
+				</configuration>
+			</plugin>
 		</plugins>
 	</build>
+
+	<profiles>
+		<profile>
+			<id>chaos</id>
+			<properties>
+				<flowforge.excluded-test-groups />
+			</properties>
+		</profile>
+	</profiles>
 
 </project>

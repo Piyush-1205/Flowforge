@@ -41,8 +41,6 @@ public class TaskWorker {
 
 	private static final Logger log = LoggerFactory.getLogger(TaskWorker.class);
 
-	private static final long SHUTDOWN_GRACE_SECONDS = 30;
-
 	private final ControlPlaneClient controlPlane;
 
 	private final Map<String, TaskHandler> handlers;
@@ -50,6 +48,8 @@ public class TaskWorker {
 	private final JsonMapper jsonMapper;
 
 	private final Duration handoffTimeout;
+
+	private final Duration shutdownGrace;
 
 	private final ExecutorService pool;
 
@@ -62,11 +62,13 @@ public class TaskWorker {
 
 	public TaskWorker(ControlPlaneClient controlPlane, List<TaskHandler> handlers, JsonMapper jsonMapper,
 			@Value("${flowforge.worker.concurrency}") int concurrency,
-			@Value("${flowforge.worker.handoff-timeout}") Duration handoffTimeout) {
+			@Value("${flowforge.worker.handoff-timeout}") Duration handoffTimeout,
+			@Value("${flowforge.worker.shutdown-grace}") Duration shutdownGrace) {
 		this.controlPlane = controlPlane;
 		this.handlers = handlers.stream().collect(Collectors.toMap(TaskHandler::handlerType, Function.identity()));
 		this.jsonMapper = jsonMapper;
 		this.handoffTimeout = handoffTimeout;
+		this.shutdownGrace = shutdownGrace;
 		this.pool = Executors.newFixedThreadPool(concurrency, new CustomizableThreadFactory("flowforge-task-"));
 		this.freeSlots = new Semaphore(concurrency);
 	}
@@ -179,11 +181,14 @@ public class TaskWorker {
 		}
 	}
 
-	/** Runs after the Kafka listener has stopped, so no new work arrives while in-flight tasks drain. */
+	/**
+	 * Runs after the Kafka listener has stopped, so no new work arrives while in-flight tasks drain. Handlers still
+	 * running after the grace period are interrupted and not reported; their leases expire and the sweeper re-queues.
+	 */
 	@PreDestroy
 	void shutdown() throws InterruptedException {
 		pool.shutdown();
-		if (!pool.awaitTermination(SHUTDOWN_GRACE_SECONDS, TimeUnit.SECONDS)) {
+		if (!pool.awaitTermination(shutdownGrace.toMillis(), TimeUnit.MILLISECONDS)) {
 			pool.shutdownNow();
 		}
 		heartbeats.shutdownNow();
