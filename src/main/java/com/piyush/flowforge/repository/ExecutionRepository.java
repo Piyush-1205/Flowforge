@@ -4,6 +4,7 @@ import com.piyush.flowforge.domain.TaskStatus;
 import com.piyush.flowforge.domain.WorkflowDefinition.TaskDefinition;
 import com.piyush.flowforge.domain.WorkflowExecution;
 import com.piyush.flowforge.domain.WorkflowExecution.FailedTask;
+import com.piyush.flowforge.domain.WorkflowExecution.Summary;
 import com.piyush.flowforge.domain.WorkflowExecution.TaskAttempt;
 import com.piyush.flowforge.domain.WorkflowExecution.TaskExecution;
 import com.piyush.flowforge.domain.WorkflowStatus;
@@ -21,6 +22,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -176,6 +178,46 @@ public class ExecutionRepository {
 					instant(rs, "finished_at"), rs.getObject("retryable", Boolean.class),
 					rs.getString("error_message")))
 			.list();
+	}
+
+	// ponytail: sorts all matching executions by created_at; add an index on (created_at) once history grows large.
+	public List<Summary> findSummaries(String workflowName, WorkflowStatus status, int limit, int offset) {
+		return jdbc.sql("""
+				SELECT w.id, w.workflow_name, w.workflow_version, w.status, w.created_at, w.updated_at,
+				       count(t.id) AS total_tasks,
+				       count(t.id) FILTER (WHERE t.status = 'SUCCEEDED') AS succeeded_tasks,
+				       count(t.id) FILTER (WHERE t.status IN ('FAILED', 'TIMED_OUT')) AS failed_tasks,
+				       count(t.id) FILTER (WHERE t.status IN ('DISPATCHED', 'RUNNING', 'RETRY_WAIT', 'CANCEL_REQUESTED'))
+				           AS active_tasks
+				FROM workflow_executions w LEFT JOIN task_executions t ON t.workflow_execution_id = w.id
+				WHERE (CAST(:workflowName AS varchar) IS NULL OR w.workflow_name = :workflowName)
+				  AND (CAST(:status AS varchar) IS NULL OR w.status = :status)
+				GROUP BY w.id
+				ORDER BY w.created_at DESC, w.id
+				LIMIT :limit OFFSET :offset
+				""")
+			.param("workflowName", workflowName, Types.VARCHAR)
+			.param("status", status == null ? null : status.name(), Types.VARCHAR)
+			.param("limit", limit)
+			.param("offset", offset)
+			.query((rs, rowNum) -> new Summary(rs.getObject("id", UUID.class), rs.getString("workflow_name"),
+					rs.getInt("workflow_version"), WorkflowStatus.valueOf(rs.getString("status")),
+					instant(rs, "created_at"), instant(rs, "updated_at"), rs.getInt("total_tasks"),
+					rs.getInt("succeeded_tasks"), rs.getInt("failed_tasks"), rs.getInt("active_tasks")))
+			.list();
+	}
+
+	/** Execution count for every workflow status, including those with none. */
+	public Map<WorkflowStatus, Long> countByStatus() {
+		Map<WorkflowStatus, Long> counts = new EnumMap<>(WorkflowStatus.class);
+		for (WorkflowStatus status : WorkflowStatus.values()) {
+			counts.put(status, 0L);
+		}
+		jdbc.sql("SELECT status, count(*) AS executions FROM workflow_executions GROUP BY status")
+			.query(rs -> {
+				counts.put(WorkflowStatus.valueOf(rs.getString("status")), rs.getLong("executions"));
+			});
+		return counts;
 	}
 
 	public List<FailedTask> findFailedTasks(String workflowName, int limit, int offset) {

@@ -19,6 +19,14 @@ public record WorkflowExecution(UUID id, String workflowName, int workflowVersio
 			Instant finishedAt, Boolean retryable, String errorMessage) {
 	}
 
+	/**
+	 * List view of an execution with task progress: {@code failedTasks} counts FAILED and TIMED_OUT, {@code activeTasks}
+	 * counts DISPATCHED, RUNNING, RETRY_WAIT and CANCEL_REQUESTED.
+	 */
+	public record Summary(UUID id, String workflowName, int workflowVersion, WorkflowStatus status, Instant createdAt,
+			Instant updatedAt, int totalTasks, int succeededTasks, int failedTasks, int activeTasks) {
+	}
+
 	/** A FAILED or TIMED_OUT task, as listed for operator inspection (the dead-letter view). */
 	public record FailedTask(UUID executionId, String workflowName, UUID taskExecutionId, String taskKey,
 			String handlerType, TaskStatus status, int attemptCount, String lastError, Instant failedAt) {

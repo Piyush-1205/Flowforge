@@ -4,7 +4,9 @@ import com.piyush.flowforge.service.ExecutionService;
 import com.piyush.flowforge.service.ExecutionService.Submission;
 import com.piyush.flowforge.domain.WorkflowExecution;
 import com.piyush.flowforge.domain.WorkflowExecution.FailedTask;
+import com.piyush.flowforge.domain.WorkflowExecution.Summary;
 import com.piyush.flowforge.domain.WorkflowExecution.TaskAttempt;
+import com.piyush.flowforge.domain.WorkflowStatus;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -54,6 +56,20 @@ public class ExecutionController {
 			.toUri()).body(submission.execution());
 	}
 
+	/** Newest first, optionally filtered by workflow name and status. */
+	@GetMapping("/executions")
+	public List<Summary> list(@RequestParam(required = false) String workflowName,
+			@RequestParam(required = false) WorkflowStatus status, @RequestParam(defaultValue = "50") int limit,
+			@RequestParam(defaultValue = "0") int offset) {
+		requireValidPage(limit, offset);
+		return service.findSummaries(workflowName, status, limit, offset);
+	}
+
+	@GetMapping("/executions/stats")
+	public Map<WorkflowStatus, Long> stats() {
+		return service.countByStatus();
+	}
+
 	/** The ETag is the execution's version; send it back as {@code If-Match} on cancel. */
 	@GetMapping("/executions/{id}")
 	public ResponseEntity<WorkflowExecution> get(@PathVariable UUID id) {
@@ -80,11 +96,15 @@ public class ExecutionController {
 	@GetMapping("/tasks/failed")
 	public List<FailedTask> failedTasks(@RequestParam(required = false) String workflowName,
 			@RequestParam(defaultValue = "50") int limit, @RequestParam(defaultValue = "0") int offset) {
+		requireValidPage(limit, offset);
+		return service.findFailedTasks(workflowName, limit, offset);
+	}
+
+	private static void requireValidPage(int limit, int offset) {
 		if (limit < 1 || limit > MAX_PAGE_SIZE || offset < 0) {
 			throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
 					"limit must be 1-" + MAX_PAGE_SIZE + " and offset must not be negative");
 		}
-		return service.findFailedTasks(workflowName, limit, offset);
 	}
 
 	private static long parseVersion(String ifMatch) {

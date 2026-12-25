@@ -1,0 +1,15 @@
+# Local development database only; the default password is for this loopback-bound container.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: flowforge
+      POSTGRES_USER: flowforge
+      POSTGRES_PASSWORD: ${FLOWFORGE_DB_PASSWORD:-flowforge}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - flowforge-postgres:/var/lib/postgresql/data
+
+volumes:
+  flowforge-postgres:

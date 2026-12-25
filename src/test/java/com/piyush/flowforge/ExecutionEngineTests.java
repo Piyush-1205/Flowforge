@@ -142,6 +142,27 @@ class ExecutionEngineTests {
 	}
 
 	@Test
+	void listsExecutionSummariesAndCountsByStatus() {
+		publish("listing", task("a", "echo"), task("b", "boom", "a"));
+		UUID failed = awaitTerminal(submit("listing", Map.of())).id();
+
+		assertThat(mvc.get().uri("/api/v1/executions?workflowName=listing&status=FAILED")).hasStatusOk()
+			.bodyJson()
+			.isLenientlyEqualTo("""
+					[{"id": "%s", "workflowName": "listing", "status": "FAILED",
+					  "totalTasks": 2, "succeededTasks": 1, "failedTasks": 1, "activeTasks": 0}]""".formatted(failed));
+		assertThat(mvc.get().uri("/api/v1/executions?workflowName=listing&status=COMPLETED")).hasStatusOk()
+			.bodyJson()
+			.isEqualTo("[]");
+		assertThat(mvc.get().uri("/api/v1/executions?status=BOGUS")).hasStatus(HttpStatus.BAD_REQUEST);
+		assertThat(mvc.get().uri("/api/v1/executions/stats")).hasStatusOk()
+			.bodyJson()
+			.extractingPath("$.FAILED")
+			.asNumber()
+			.satisfies(count -> assertThat(count.longValue()).isPositive());
+	}
+
+	@Test
 	void idempotencyKeyReplaysSameRequestAndRejectsDifferentInput() throws Exception {
 		publish("idempotent", task("a", "echo"));
 

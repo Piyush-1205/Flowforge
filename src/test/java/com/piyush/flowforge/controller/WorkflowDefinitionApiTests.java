@@ -47,6 +47,21 @@ class WorkflowDefinitionApiTests {
 	}
 
 	@Test
+	void listsDefinitionsNewestVersionFirstAndHandlerTypes() {
+		assertThat(publish(diamond("listed", 1))).hasStatus(HttpStatus.CREATED);
+		assertThat(publish(diamond("listed", 2))).hasStatus(HttpStatus.CREATED);
+
+		assertThat(mvc.get().uri("/api/v1/workflows")).hasStatusOk()
+			.bodyJson()
+			.extractingPath("$[?(@.name == 'listed')].version")
+			.asArray()
+			.containsExactly(2, 1);
+		assertThat(mvc.get().uri("/api/v1/workflows/handler-types")).hasStatusOk()
+			.bodyJson()
+			.isEqualTo("[\"echo\"]");
+	}
+
+	@Test
 	void rejectsDuplicateVersionWithConflict() {
 		assertThat(publish(diamond("billing", 1))).hasStatus(HttpStatus.CREATED);
 

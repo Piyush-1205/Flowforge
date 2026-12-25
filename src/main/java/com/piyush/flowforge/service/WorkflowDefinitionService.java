@@ -6,11 +6,15 @@ import com.piyush.flowforge.repository.WorkflowDefinitionRepository;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 
 @Service
 public class WorkflowDefinitionService {
+
+	private static final int MAX_LISTED = 500;
 
 	private final WorkflowDefinitionRepository repository;
 
@@ -33,5 +37,14 @@ public class WorkflowDefinitionService {
 
 	public Optional<WorkflowDefinition> find(String name, int version) {
 		return repository.find(name, version);
+	}
+
+	// ponytail: unpaginated up to MAX_LISTED; add paging when a deployment holds more definitions than that.
+	public List<WorkflowDefinition> list() {
+		return repository.findAll(MAX_LISTED);
+	}
+
+	public Set<String> handlerTypes() {
+		return new TreeSet<>(allowedHandlerTypes);
 	}
 }

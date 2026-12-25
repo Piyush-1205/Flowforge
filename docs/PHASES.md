@@ -72,6 +72,14 @@ Build FlowForge **one phase at a time**. Each phase is a self-contained vertical
   - Command: `./mvnw test`
 - **Suggested GitHub Commit:** `feat(reliability): add leases, fencing tokens, retries, timeouts, and cancellation`
 
+### Phase 3.5 — Operator Console (ADR-005)
+
+- **Goal:** Make the Phase 1–3 behaviour visible: live DAG state, attempt timeline, dead letters, and cancel/retry through the public API.
+- **Deliverables:** `frontend/` (React + Vite), bounded list/stats endpoints (`GET /api/v1/workflows`, `/workflows/handler-types`, `/executions`, `/executions/stats`), `demo` profile with `delay` and `chaos` handlers, `compose.yaml` for local PostgreSQL.
+- **Run:** `docker compose up -d`, `./mvnw spring-boot:run -Dspring-boot.run.profiles=demo`, then `cd frontend && npm install && npm run dev` (http://localhost:5173).
+- **Verification:** `./mvnw test`, `npm run build`, `npm run lint`.
+- **Suggested GitHub Commit:** `feat(ui): add operator console with live DAG, attempt timeline and operator actions`
+
 ---
 
 ## Phase 4 — Multi-Module Split, Transactional Outbox & Distributed Worker Runtime

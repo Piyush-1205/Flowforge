@@ -18,6 +18,8 @@ import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
 
 import java.net.URI;
+import java.util.List;
+import java.util.Set;
 
 @RestController
 @RequestMapping("/api/v1/workflows")
@@ -37,6 +39,17 @@ public class WorkflowDefinitionController {
 			.buildAndExpand(definition.name(), definition.version())
 			.toUri();
 		return ResponseEntity.created(location).body(definition);
+	}
+
+	@GetMapping
+	public List<WorkflowDefinition> list() {
+		return service.list();
+	}
+
+	/** Handler types a definition may reference; the UI uses this to validate before publishing. */
+	@GetMapping("/handler-types")
+	public Set<String> handlerTypes() {
+		return service.handlerTypes();
 	}
 
 	@GetMapping("/{name}/versions/{version}")

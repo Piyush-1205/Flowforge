@@ -63,7 +63,7 @@ FlowForge starts as a **modular monolith control plane** with **strictly separat
 | **Failure Handling** | Transient vs. permanent error classification, exponential backoff with jitter, max attempts, terminal/DLQ inspection, manual retry | Automated poison-pill quarantine heuristics |
 | **Lifecycle Controls** | Cooperative cancellation, task & workflow execution timeouts, graceful shutdown | Pause/resume workflow mid-flight |
 | **Security & Audit** | Separate user & scoped worker auth, RBAC roles, secret redaction, immutable audit log | OIDC/SSO federation, customer-managed KMS |
-| **Observability** | Structured JSON logs, Prometheus low-cardinality metrics, OpenTelemetry trace propagation, k6 benchmarks | Full web Admin UI |
+| **Observability** | Structured JSON logs, Prometheus low-cardinality metrics, OpenTelemetry trace propagation, k6 benchmarks, read-mostly operator console over the public API (`frontend/`, see `docs/adr/ADR-005-operator-console.md`) | Full admin UI (user management, definition editing beyond publish) |
 
 ---
 

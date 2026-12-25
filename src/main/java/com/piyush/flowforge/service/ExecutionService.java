@@ -3,6 +3,7 @@ package com.piyush.flowforge.service;
 import com.piyush.flowforge.domain.WorkflowDefinition;
 import com.piyush.flowforge.domain.WorkflowExecution;
 import com.piyush.flowforge.domain.WorkflowExecution.FailedTask;
+import com.piyush.flowforge.domain.WorkflowExecution.Summary;
 import com.piyush.flowforge.domain.WorkflowExecution.TaskAttempt;
 import com.piyush.flowforge.domain.WorkflowStatus;
 import com.piyush.flowforge.repository.ExecutionRepository;
@@ -135,6 +136,16 @@ public class ExecutionService {
 			executions.transitionWorkflow(executionId, WorkflowStatus.RUNNING, WorkflowStatus.TIMED_OUT);
 			executions.stopUnfinishedTasks(executionId);
 		}
+	}
+
+	@Transactional(readOnly = true)
+	public List<Summary> findSummaries(String workflowName, WorkflowStatus status, int limit, int offset) {
+		return executions.findSummaries(workflowName, status, limit, offset);
+	}
+
+	@Transactional(readOnly = true)
+	public Map<WorkflowStatus, Long> countByStatus() {
+		return executions.countByStatus();
 	}
 
 	@Transactional(readOnly = true)
