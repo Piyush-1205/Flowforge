@@ -3,8 +3,10 @@ package com.piyush.flowforge.worker;
 import com.piyush.flowforge.taskspi.TaskClaim;
 import com.piyush.flowforge.taskspi.TaskDispatch;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.client.BufferingClientHttpRequestFactory;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
+import org.springframework.util.Assert;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 
@@ -18,20 +20,28 @@ import java.util.UUID;
 /**
  * The worker protocol over HTTP. {@code 409} means the claim or fencing token is no longer current: the worker must
  * stop and discard its result. Network errors propagate; the lease then expires and the sweeper re-queues the task.
+ * Every call authenticates with the worker's own account, which may use only the worker endpoints.
  */
-// ponytail: unauthenticated until Phase 6 adds scoped worker credentials.
 @Component
 public class ControlPlaneClient {
 
 	private final RestClient http;
 
 	public ControlPlaneClient(RestClient.Builder builder, @Value("${flowforge.worker.control-plane-url}") String baseUrl,
+			@Value("${flowforge.worker.username}") String username,
+			@Value("${flowforge.worker.password}") String password,
 			@Value("${flowforge.worker.connect-timeout}") Duration connectTimeout,
 			@Value("${flowforge.worker.read-timeout}") Duration readTimeout) {
+		Assert.hasText(username, "flowforge.worker.username (FLOWFORGE_WORKER_USERNAME) is required");
+		Assert.hasText(password, "flowforge.worker.password (FLOWFORGE_WORKER_PASSWORD) is required");
 		JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(
 				HttpClient.newBuilder().connectTimeout(connectTimeout).build());
 		requestFactory.setReadTimeout(readTimeout);
-		this.http = builder.baseUrl(baseUrl + "/api/v1/worker/tasks").requestFactory(requestFactory).build();
+		this.http = builder.baseUrl(baseUrl + "/api/v1/worker/tasks")
+			.defaultHeaders(headers -> headers.setBasicAuth(username, password))
+			// Buffered so every request carries Content-Length; the control plane refuses chunked bodies.
+			.requestFactory(new BufferingClientHttpRequestFactory(requestFactory))
+			.build();
 	}
 
 	public Optional<TaskClaim> claim(TaskDispatch dispatch, String workerId) {

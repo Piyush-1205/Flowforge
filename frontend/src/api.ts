@@ -1,4 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useSyncExternalStore } from 'react'
 
 export type TaskStatus =
   | 'PENDING'
@@ -97,6 +98,21 @@ export type FailedTask = {
 
 export type Page = { limit: number; offset: number }
 
+export type Role = 'WORKFLOW_AUTHOR' | 'OPERATOR' | 'ADMIN' | 'WORKER'
+
+export type Me = { username: string; roles: Role[] }
+
+export type AuditEntry = {
+  id: string
+  actorId: string
+  actorRole: string
+  action: string
+  resourceType: string
+  resourceId: string
+  metadata: Json
+  occurredAt: string
+}
+
 export class ApiError extends Error {
   readonly status: number
   readonly errors: string[]
@@ -118,11 +134,50 @@ export const isTerminalWorkflow = (status: WorkflowStatus) => TERMINAL_WORKFLOW.
 export const isSettled = (execution: WorkflowExecution) =>
   isTerminalWorkflow(execution.status) && execution.tasks.every((task) => isTerminalTask(task.status))
 
+// HTTP Basic credentials live in sessionStorage: they survive reloads but are dropped when the tab closes.
+const CREDENTIALS_KEY = 'flowforge.credentials'
+let credentials = sessionStorage.getItem(CREDENTIALS_KEY)
+const credentialListeners = new Set<() => void>()
+
+function setCredentials(value: string | null) {
+  credentials = value
+  if (value) sessionStorage.setItem(CREDENTIALS_KEY, value)
+  else sessionStorage.removeItem(CREDENTIALS_KEY)
+  credentialListeners.forEach((listener) => listener())
+}
+
+const basic = (username: string, password: string) => {
+  const bytes = new TextEncoder().encode(`${username}:${password}`)
+  return `Basic ${btoa(String.fromCharCode(...bytes))}`
+}
+
+export const useSignedIn = () =>
+  useSyncExternalStore(
+    (listener) => {
+      credentialListeners.add(listener)
+      return () => credentialListeners.delete(listener)
+    },
+    () => credentials !== null,
+  )
+
+/** Verifies the credentials against the control plane before keeping them. */
+export async function signIn(username: string, password: string): Promise<void> {
+  const authorization = basic(username, password)
+  await send('/me', { headers: { Authorization: authorization } })
+  setCredentials(authorization)
+}
+
+export const signOut = () => setCredentials(null)
+
 async function send(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers)
   headers.set('Accept', 'application/json')
+  // Tells the control plane to omit the Basic challenge, which would make the browser show its own login dialog.
+  headers.set('X-Requested-With', 'XMLHttpRequest')
+  if (!headers.has('Authorization') && credentials) headers.set('Authorization', credentials)
   if (init.body) headers.set('Content-Type', 'application/json')
   const response = await fetch(`/api/v1${path}`, { ...init, headers })
+  if (response.status === 401 && headers.get('Authorization') === credentials) signOut()
   if (!response.ok) {
     let problem: { detail?: string; title?: string; errors?: string[] } = {}
     try {
@@ -154,6 +209,27 @@ function query(params: Record<string, string | number | undefined>) {
 }
 
 const LIVE_MS = 2000
+
+export const useMe = () => useQuery({ queryKey: ['me'], queryFn: () => request<Me>('/me'), staleTime: Infinity })
+
+/** Mirrors the control plane's role matrix so the console only offers actions the user may perform. */
+export function usePermissions() {
+  const roles = useMe().data?.roles ?? []
+  const has = (...allowed: Role[]) => allowed.some((role) => roles.includes(role))
+  return {
+    canPublish: has('WORKFLOW_AUTHOR', 'ADMIN'),
+    canOperate: has('OPERATOR', 'ADMIN'),
+    canAudit: has('ADMIN'),
+  }
+}
+
+export const useAuditLogs = (page: Page) =>
+  useQuery({
+    queryKey: ['audit-logs', page],
+    queryFn: () => request<AuditEntry[]>(`/audit-logs${query(page)}`),
+    refetchInterval: LIVE_MS,
+    placeholderData: keepPreviousData,
+  })
 
 export const useStats = () =>
   useQuery({

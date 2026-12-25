@@ -20,8 +20,8 @@ import java.util.UUID;
 /**
  * Worker protocol: claim a dispatched task, heartbeat to keep the lease, then complete or fail it with the fencing
  * token from the claim. A token superseded by a newer attempt is rejected with {@code 409 STALE_FENCING_TOKEN}.
+ * Only WORKER accounts may call these endpoints.
  */
-// ponytail: unauthenticated until Phase 6 adds worker credentials; reachable only on a trusted network until then.
 @RestController
 @RequestMapping("/api/v1/worker/tasks/{taskId}")
 public class WorkerController {

@@ -1,6 +1,6 @@
 import { ArrowRight, Inbox, ListChecks, Rocket, Upload } from 'lucide-react'
 import { Link, useNavigate } from 'react-router-dom'
-import { useExecutions, useFailedTasks, useStats, WORKFLOW_STATUSES } from '../api'
+import { useExecutions, useFailedTasks, usePermissions, useStats, WORKFLOW_STATUSES } from '../api'
 import { ExecutionTable } from './Executions'
 import { cn, useNow, TONES, WORKFLOW_STATUS } from '../lib'
 import { Button, Card, EmptyState, IdChip, PageHeader, RelativeTime, Skeleton, TaskStatusBadge } from '../components/ui'
@@ -11,6 +11,7 @@ export function Overview() {
   const stats = useStats()
   const recent = useExecutions({ limit: 8, offset: 0 })
   const failed = useFailedTasks({ limit: 5, offset: 0 })
+  const { canPublish, canOperate } = usePermissions()
 
   const total = WORKFLOW_STATUSES.reduce((sum, status) => sum + (stats.data?.[status] ?? 0), 0)
   const finished = (stats.data?.COMPLETED ?? 0) + (stats.data?.FAILED ?? 0) + (stats.data?.TIMED_OUT ?? 0)
@@ -23,12 +24,16 @@ export function Overview() {
         description="Live state of every workflow execution in the control plane."
         actions={
           <>
-            <Button icon={Upload} onClick={() => navigate('/workflows?publish=1')}>
-              Publish
-            </Button>
-            <Button variant="primary" icon={Rocket} onClick={() => navigate('/workflows')}>
-              Run workflow
-            </Button>
+            {canPublish && (
+              <Button icon={Upload} onClick={() => navigate('/workflows?publish=1')}>
+                Publish
+              </Button>
+            )}
+            {canOperate && (
+              <Button variant="primary" icon={Rocket} onClick={() => navigate('/workflows')}>
+                Run workflow
+              </Button>
+            )}
           </>
         }
       />
@@ -90,7 +95,7 @@ export function Overview() {
               icon={ListChecks}
               title="No executions yet"
               description="Publish a workflow definition, then run it to see it here."
-              action={<Button variant="primary" icon={Rocket} onClick={() => navigate('/workflows')}>Run a workflow</Button>}
+              action={canOperate && <Button variant="primary" icon={Rocket} onClick={() => navigate('/workflows')}>Run a workflow</Button>}
             />
           ) : (
             <ExecutionTable executions={recent.data} now={now} compact />

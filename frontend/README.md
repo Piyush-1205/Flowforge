@@ -10,6 +10,8 @@ java -jar modules/worker-runtime/target/worker-runtime-0.0.1-SNAPSHOT-exec.jar -
 cd frontend && npm install && npm run dev                                                                       # http://localhost:5173
 ```
 
+Sign in with a demo account: `admin`, `operator` or `author`, each with the password `flowforge-<name>` (for example `admin` / `flowforge-admin`). Actions your roles do not allow are hidden. These accounts exist only under the `demo` profile.
+
 Vite proxies `/api` to `http://localhost:8080`; set `FLOWFORGE_API_URL` to point elsewhere.
 
 `npm run build` type-checks and bundles, and `npm run lint` runs oxlint.

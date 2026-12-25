@@ -12,6 +12,7 @@ import com.piyush.flowforge.repository.WorkflowDefinitionRepository;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.SerializationFeature;
@@ -39,6 +40,8 @@ public class ExecutionService {
 
 	private final JsonMapper jsonMapper;
 
+	private final AuditService audit;
+
 	private final Clock clock;
 
 	private final int defaultMaxAttempts;
@@ -46,12 +49,13 @@ public class ExecutionService {
 	private final int defaultTaskTimeoutSeconds;
 
 	public ExecutionService(ExecutionRepository executions, WorkflowDefinitionRepository definitions,
-			JsonMapper jsonMapper, Clock clock,
+			JsonMapper jsonMapper, AuditService audit, Clock clock,
 			@Value("${flowforge.tasks.default-max-attempts}") int defaultMaxAttempts,
 			@Value("${flowforge.tasks.default-timeout}") Duration defaultTaskTimeout) {
 		this.executions = executions;
 		this.definitions = definitions;
 		this.jsonMapper = jsonMapper;
+		this.audit = audit;
 		this.clock = clock;
 		this.defaultMaxAttempts = defaultMaxAttempts;
 		this.defaultTaskTimeoutSeconds = Math.toIntExact(defaultTaskTimeout.toSeconds());
@@ -59,7 +63,8 @@ public class ExecutionService {
 
 	/**
 	 * Creates an execution, or returns the existing one when the same idempotency key is replayed with the same
-	 * workflow version and input. Reusing a key with different content is rejected with 409.
+	 * workflow version and input. Reusing a key with different content is rejected with 409. Keys are scoped to the
+	 * authenticated caller.
 	 */
 	@Transactional
 	public Submission submit(String idempotencyKey, String workflowName, int version, Map<String, Object> input) {
@@ -75,15 +80,18 @@ public class ExecutionService {
 		WorkflowDefinition definition = definitions.find(workflowName, version)
 			.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Workflow definition not found"));
 
-		Optional<UUID> created = executions.insertExecution(workflowName, version, idempotencyKey, inputHash, inputJson,
-				definition.timeoutSeconds(), clock.instant());
+		String caller = AuditService.actorId();
+		Optional<UUID> created = executions.insertExecution(caller, workflowName, version, idempotencyKey, inputHash,
+				inputJson, definition.timeoutSeconds(), clock.instant());
 		if (created.isEmpty()) {
-			UUID replayed = executions.findReplay(workflowName, idempotencyKey, inputHash)
+			UUID replayed = executions.findReplay(caller, workflowName, idempotencyKey, inputHash)
 				.orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT,
 						"Idempotency-Key was already used with a different request"));
 			return new Submission(executions.find(replayed).orElseThrow(), false);
 		}
 		executions.insertTasks(created.get(), definition.tasks(), defaultMaxAttempts, defaultTaskTimeoutSeconds);
+		audit.record("EXECUTION_STARTED", "workflow_execution", created.get().toString(),
+				Map.of("workflowName", workflowName, "workflowVersion", version));
 		return new Submission(executions.find(created.get()).orElseThrow(), true);
 	}
 
@@ -107,6 +115,7 @@ public class ExecutionService {
 		executions.transitionWorkflow(executionId, WorkflowStatus.RUNNING, WorkflowStatus.CANCELLING);
 		executions.stopUnfinishedTasks(executionId);
 		executions.finishWorkflowIfAllTasksTerminal(executionId);
+		audit.record("EXECUTION_CANCEL_REQUESTED", "workflow_execution", executionId.toString(), Map.of());
 		return executions.find(executionId).orElseThrow();
 	}
 
@@ -119,6 +128,7 @@ public class ExecutionService {
 		executions.resumeWorkflow(executionId, clock.instant());
 		executions.resumeFailedTasks(executionId);
 		executions.promoteUnblockedTasks(executionId);
+		audit.record("EXECUTION_RETRIED", "workflow_execution", executionId.toString(), Map.of());
 		return executions.find(executionId).orElseThrow();
 	}
 
@@ -158,7 +168,8 @@ public class ExecutionService {
 			.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Workflow execution not found"));
 	}
 
-	@Transactional(readOnly = true)
+	/** One snapshot for the workflow row and its tasks, so a concurrent transition is never seen half-applied. */
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
 	public Optional<WorkflowExecution> find(UUID executionId) {
 		return executions.find(executionId);
 	}

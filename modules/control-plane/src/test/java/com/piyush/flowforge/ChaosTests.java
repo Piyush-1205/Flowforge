@@ -124,14 +124,20 @@ class ChaosTests {
 			.satisfies(attempt -> assertThat(attempt.status()).isEqualTo(SUCCEEDED)));
 	}
 
-	/** Invariant: a worker that dies mid-task loses its lease; the task is re-queued and another worker finishes it. */
+	/**
+	 * Invariant: a worker that dies mid-task loses its lease; the task is re-queued and another worker finishes it. The
+	 * worker is cut off before it is stopped, so nothing it sends while dying reaches the control plane, as in a crash.
+	 */
 	@Test
-	void workerCrashMidTaskIsRecoveredByAnotherWorker() {
+	void workerCrashMidTaskIsRecoveredByAnotherWorker() throws Exception {
 		ConfigurableApplicationContext app = startControlPlane(freePort(), true);
-		ConfigurableApplicationContext doomed = startWorker(app, "crash", "--flowforge.worker.shutdown-grace=0s");
+		PartitionProxy proxy = new PartitionProxy(controlPlaneUrl(app));
+		running.push(proxy);
+		ConfigurableApplicationContext doomed = startWorker(proxy.url(), "crash", "--flowforge.worker.shutdown-grace=0s");
 		UUID id = submit(app, "worker-crash", task("a", "crash-once"));
 		await().atMost(TIMEOUT).until(() -> taskOf(execution(app, id), "a").status() == RUNNING);
 
+		proxy.partitioned = true;
 		running.remove(doomed);
 		doomed.close();
 		startWorker(app, "crash");
@@ -143,6 +149,31 @@ class ChaosTests {
 		assertThat(attempts).extracting(TaskAttempt::status, TaskAttempt::errorMessage)
 			.containsExactly(tuple(FAILED, "worker lease expired"), tuple(SUCCEEDED, null));
 		assertThat(attempts.get(0).workerId()).isNotEqualTo(attempts.get(1).workerId());
+	}
+
+	/**
+	 * Invariant: a worker stopped mid-task releases the task when its drain period runs out: the attempt is reported
+	 * as a retryable failure at once, without waiting for the lease to expire, and another worker finishes the task.
+	 */
+	@Test
+	void workerShutdownReleasesUnfinishedTaskForRetry() {
+		ConfigurableApplicationContext app = startControlPlane(freePort(), true);
+		ConfigurableApplicationContext draining = startWorker(app, "drain", "--flowforge.worker.shutdown-grace=200ms");
+		UUID id = submit(app, "worker-drain", task("a", "crash-once"));
+		await().atMost(TIMEOUT).until(() -> taskOf(execution(app, id), "a").status() == RUNNING);
+
+		running.remove(draining);
+		draining.close();
+		assertThat(attempts(app, id)).singleElement().satisfies(attempt -> {
+			assertThat(attempt.status()).isEqualTo(FAILED);
+			assertThat(attempt.errorMessage()).isEqualTo("worker shutting down");
+			assertThat(attempt.retryable()).isTrue();
+		});
+		startWorker(app, "drain");
+
+		WorkflowExecution done = awaitTerminal(app, id);
+		assertThat(done.status()).isEqualTo(WorkflowStatus.COMPLETED);
+		assertThat(taskOf(done, "a").output()).isEqualTo(Map.of("attempt", 2));
 	}
 
 	/**
@@ -448,6 +479,7 @@ class ChaosTests {
 				HttpResponse<byte[]> response = client.send(HttpRequest
 					.newBuilder(URI.create(target + exchange.getRequestURI()))
 					.header("Content-Type", "application/json")
+					.header("Authorization", exchange.getRequestHeaders().getFirst("Authorization"))
 					.method(exchange.getRequestMethod(),
 							BodyPublishers.ofByteArray(exchange.getRequestBody().readAllBytes()))
 					.build(), BodyHandlers.ofByteArray());

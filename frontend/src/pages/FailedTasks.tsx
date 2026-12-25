@@ -1,7 +1,7 @@
 import { ArrowUpRight, Inbox, RotateCcw } from 'lucide-react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
-import { ApiError, useFailedTasks, useRetryExecution, useWorkflows } from '../api'
+import { ApiError, useFailedTasks, usePermissions, useRetryExecution, useWorkflows } from '../api'
 import { cn, useNow } from '../lib'
 import { Button, Card, EmptyState, IdChip, inputClass, PageHeader, Pagination, RelativeTime, rowClass, Skeleton, tableClass, TaskStatusBadge, tdClass, thClass } from '../components/ui'
 
@@ -15,6 +15,7 @@ export function FailedTasks() {
   const failed = useFailedTasks({ workflowName, limit: PAGE_SIZE, offset })
   const workflows = useWorkflows()
   const retry = useRetryExecution()
+  const { canOperate } = usePermissions()
   const names = [...new Set(workflows.data?.map((definition) => definition.name))]
 
   const setFilter = (workflow?: string, nextOffset = 0) => {
@@ -110,9 +111,11 @@ export function FailedTasks() {
                               >
                                 Inspect <ArrowUpRight className="size-3.5" />
                               </Link>
-                              <Button size="sm" icon={RotateCcw} loading={retry.isPending && retry.variables === task.executionId} onClick={() => resume(task.executionId)}>
-                                Retry
-                              </Button>
+                              {canOperate && (
+                                <Button size="sm" icon={RotateCcw} loading={retry.isPending && retry.variables === task.executionId} onClick={() => resume(task.executionId)}>
+                                  Retry
+                                </Button>
+                              )}
                             </div>
                           </td>
                         </tr>

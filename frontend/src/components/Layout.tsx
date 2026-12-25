@@ -5,7 +5,9 @@ import {
   Inbox,
   LayoutDashboard,
   ListChecks,
+  LogOut,
   Moon,
+  ScrollText,
   Search,
   Sun,
   Upload,
@@ -15,7 +17,7 @@ import {
 import { useEffect, useState, type ReactNode } from 'react'
 import { NavLink, Outlet, useNavigate } from 'react-router-dom'
 import { Toaster } from 'sonner'
-import { useStats, type ExecutionSummary } from '../api'
+import { signOut, useMe, usePermissions, useStats, type ExecutionSummary } from '../api'
 import { cn, shortId, UUID_PATTERN, WORKFLOW_STATUS } from '../lib'
 import { useTheme } from '../lib'
 
@@ -26,11 +28,21 @@ const NAV: { to: string; label: string; icon: LucideIcon }[] = [
   { to: '/failed', label: 'Failed tasks', icon: Inbox },
 ]
 
+const AUDIT_NAV = { to: '/audit', label: 'Audit log', icon: ScrollText }
+
+/** Navigation for the signed-in user; the audit log is listed for admins only. */
+function useNav() {
+  const { canAudit } = usePermissions()
+  return canAudit ? [...NAV, AUDIT_NAV] : NAV
+}
+
 export function Layout() {
   const [paletteOpen, setPaletteOpen] = useState(false)
   const { theme, toggle } = useTheme()
   const stats = useStats()
   const reachable = !stats.isError
+  const nav = useNav()
+  const me = useMe()
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -54,7 +66,7 @@ export function Layout() {
           </div>
         </div>
         <nav className="flex-1 space-y-0.5 px-3 py-2">
-          {NAV.map(({ to, label, icon: Icon }) => (
+          {nav.map(({ to, label, icon: Icon }) => (
             <NavLink
               key={to}
               to={to}
@@ -89,7 +101,7 @@ export function Layout() {
       <div className="flex min-w-0 flex-1 flex-col lg:pl-60">
         <header className="sticky top-0 z-20 flex h-16 items-center gap-3 border-b border-zinc-200 bg-zinc-50/80 px-4 backdrop-blur sm:px-8 dark:border-zinc-800/80 dark:bg-zinc-950/80">
           <nav className="flex gap-1 lg:hidden">
-            {NAV.map(({ to, icon: Icon, label }) => (
+            {nav.map(({ to, icon: Icon, label }) => (
               <NavLink key={to} to={to} end={to === '/'} title={label} className={({ isActive }) => cn('rounded-lg p-2', isActive ? 'bg-indigo-500/10 text-indigo-600' : 'text-zinc-500')}>
                 <Icon className="size-4" />
               </NavLink>
@@ -103,13 +115,26 @@ export function Layout() {
             <span className="flex-1 text-left">Search or jump to…</span>
             <kbd className="rounded border border-zinc-200 px-1.5 font-sans text-[10px] dark:border-zinc-700">⌘K</kbd>
           </button>
-          <div className="ml-auto">
+          <div className="ml-auto flex items-center gap-1">
+            {me.data && (
+              <div className="mr-2 hidden text-right sm:block">
+                <p className="text-xs font-medium text-zinc-800 dark:text-zinc-200">{me.data.username}</p>
+                <p className="text-[11px] text-zinc-500">{me.data.roles.map((role) => role.replaceAll('_', ' ').toLowerCase()).join(', ')}</p>
+              </div>
+            )}
             <button
               onClick={toggle}
               title="Toggle theme"
               className="rounded-lg p-2 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
             >
               {theme === 'dark' ? <Sun className="size-4" /> : <Moon className="size-4" />}
+            </button>
+            <button
+              onClick={signOut}
+              title="Sign out"
+              className="rounded-lg p-2 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+            >
+              <LogOut className="size-4" />
             </button>
           </div>
         </header>
@@ -129,6 +154,8 @@ function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenChange: (
   const client = useQueryClient()
   const { toggle } = useTheme()
   const [search, setSearch] = useState('')
+  const nav = useNav()
+  const { canPublish } = usePermissions()
 
   const recent = client
     .getQueriesData<ExecutionSummary[]>({ queryKey: ['executions'] })
@@ -170,16 +197,18 @@ function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenChange: (
           </PaletteGroup>
         )}
         <PaletteGroup heading="Navigate">
-          {NAV.map(({ to, label, icon }) => (
+          {nav.map(({ to, label, icon }) => (
             <PaletteItem key={to} value={`go ${label}`} icon={icon} onSelect={() => go(to)}>
               {label}
             </PaletteItem>
           ))}
         </PaletteGroup>
         <PaletteGroup heading="Actions">
-          <PaletteItem value="publish workflow definition" icon={Upload} onSelect={() => go('/workflows?publish=1')}>
-            Publish workflow definition
-          </PaletteItem>
+          {canPublish && (
+            <PaletteItem value="publish workflow definition" icon={Upload} onSelect={() => go('/workflows?publish=1')}>
+              Publish workflow definition
+            </PaletteItem>
+          )}
           <PaletteItem
             value="toggle theme dark light"
             icon={Moon}

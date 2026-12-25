@@ -41,6 +41,11 @@ public class TaskWorker {
 
 	private static final Logger log = LoggerFactory.getLogger(TaskWorker.class);
 
+	static final String SHUTDOWN_ERROR = "worker shutting down";
+
+	/** How long interrupted tasks get to report their release before the worker exits regardless. */
+	private static final Duration RELEASE_TIMEOUT = Duration.ofSeconds(10);
+
 	private final ControlPlaneClient controlPlane;
 
 	private final Map<String, TaskHandler> handlers;
@@ -113,6 +118,9 @@ public class TaskWorker {
 	}
 
 	private void run(TaskDispatch dispatch) {
+		if (pool.isShutdown()) {
+			return; // queued before shutdown began: leave it unclaimed for the next worker
+		}
 		TaskClaim claim = controlPlane.claim(dispatch, workerId).orElse(null);
 		if (claim == null) {
 			log.debug("Task {} was not claimable (duplicate or stale hint)", dispatch.taskExecutionId());
@@ -129,6 +137,7 @@ public class TaskWorker {
 
 		Map<String, Object> output = null;
 		Exception failure = null;
+		boolean interrupted;
 		Thread worker = Thread.currentThread();
 		AtomicBoolean executing = new AtomicBoolean(true);
 		long period = Math.max(claim.leaseMillis() / 3, 1);
@@ -145,7 +154,7 @@ public class TaskWorker {
 			synchronized (executing) {
 				executing.set(false);
 			}
-			Thread.interrupted();
+			interrupted = Thread.interrupted();
 		}
 
 		if (failure == null) {
@@ -154,9 +163,11 @@ public class TaskWorker {
 						context.attempt());
 			}
 		}
-		else if (failure instanceof InterruptedException && pool.isShutdown()) {
-			// Shutting down: the lease expires and the sweeper re-queues the task; it did not fail.
-			worker.interrupt();
+		else if ((failure instanceof InterruptedException || interrupted) && pool.isShutdown()) {
+			// Stopped by shutdown, not by the task: report it as retryable so it is re-queued now instead of when the
+			// lease expires.
+			log.info("Task {} attempt {} interrupted by shutdown; releasing it for retry", taskId, context.attempt());
+			controlPlane.fail(taskId, token, SHUTDOWN_ERROR, true);
 		}
 		else {
 			log.warn("Task {} attempt {} failed: {}", taskId, context.attempt(), failure.getClass().getSimpleName());
@@ -183,13 +194,17 @@ public class TaskWorker {
 
 	/**
 	 * Runs after the Kafka listener has stopped, so no new work arrives while in-flight tasks drain. Handlers still
-	 * running after the grace period are interrupted and not reported; their leases expire and the sweeper re-queues.
+	 * running after the grace period are interrupted and report a retryable failure; any that ignore the interrupt are
+	 * abandoned after a bounded wait, and their leases expire.
 	 */
 	@PreDestroy
 	void shutdown() throws InterruptedException {
 		pool.shutdown();
 		if (!pool.awaitTermination(shutdownGrace.toMillis(), TimeUnit.MILLISECONDS)) {
 			pool.shutdownNow();
+			if (!pool.awaitTermination(RELEASE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)) {
+				log.warn("Some tasks ignored interruption; their leases will expire");
+			}
 		}
 		heartbeats.shutdownNow();
 	}

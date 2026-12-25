@@ -39,9 +39,6 @@ import java.util.UUID;
 @Repository
 public class ExecutionRepository {
 
-	// ponytail: single caller until Phase 6 adds authentication; then the caller id becomes a parameter.
-	private static final String CALLER_ID = "anonymous";
-
 	private static final TypeReference<Map<String, Object>> JSON_OBJECT = new TypeReference<>() {
 	};
 
@@ -75,7 +72,7 @@ public class ExecutionRepository {
 	 * @return the new execution id, or empty if the idempotency key is already taken (including by a concurrent
 	 * transaction, which this insert waits for)
 	 */
-	public Optional<UUID> insertExecution(String workflowName, int version, String idempotencyKey, String inputHash,
+	public Optional<UUID> insertExecution(String callerId, String workflowName, int version, String idempotencyKey, String inputHash,
 			String inputJson, Integer timeoutSeconds, Instant now) {
 		return jdbc.sql("""
 				INSERT INTO workflow_executions
@@ -89,7 +86,7 @@ public class ExecutionRepository {
 			.param("name", workflowName)
 			.param("version", version)
 			.param("status", WorkflowStatus.RUNNING.name())
-			.param("caller", CALLER_ID)
+			.param("caller", callerId)
 			.param("key", idempotencyKey)
 			.param("hash", inputHash)
 			.param("input", inputJson)
@@ -99,12 +96,12 @@ public class ExecutionRepository {
 			.optional();
 	}
 
-	public Optional<UUID> findReplay(String workflowName, String idempotencyKey, String inputHash) {
+	public Optional<UUID> findReplay(String callerId, String workflowName, String idempotencyKey, String inputHash) {
 		return jdbc.sql("""
 				SELECT id FROM workflow_executions
 				WHERE caller_id = :caller AND workflow_name = :name AND idempotency_key = :key AND input_hash = :hash
 				""")
-			.param("caller", CALLER_ID)
+			.param("caller", callerId)
 			.param("name", workflowName)
 			.param("key", idempotencyKey)
 			.param("hash", inputHash)

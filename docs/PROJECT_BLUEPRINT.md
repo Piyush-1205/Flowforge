@@ -234,6 +234,8 @@ States: `RUNNING -> COMPLETED | FAILED | TIMED_OUT | CANCELLING -> CANCELLED`, e
 | `/api/v1/executions/{id}/cancel` | `POST` | Request workflow cancellation | Optional `If-Match` with the execution `version` (the `GET` ETag), `412` on mismatch; idempotent |
 | `/api/v1/executions/{id}/retry` | `POST` | Operator resume of a `FAILED` workflow | Re-runs failed/timed-out tasks with one extra attempt and their skipped dependents; `409` unless `FAILED` |
 | `/api/v1/tasks/failed` | `GET` | List exhausted / DLQ tasks for inspection | Paginated (`limit` ≤ 100, `offset`) & filterable by `workflowName` |
+| `/api/v1/me` | `GET` | Current user and roles | Any authenticated user |
+| `/api/v1/audit-logs` | `GET` | Read the append-only audit trail, newest first | `ADMIN` only; paginated (`limit` ≤ 100, `offset`) |
 | `/api/v1/worker/tasks/{taskExecutionId}/claim` | `POST` | Worker claims task lease | Scoped worker auth; requires the hint's `dispatchGeneration`; returns `{task: {fencingToken, deadline, inputs…}, leaseMillis}`; `409 TASK_NOT_CLAIMABLE` |
 | `/api/v1/worker/tasks/{taskExecutionId}/heartbeat` | `POST` | Worker renews lease | Requires `fencingToken`; returns `cancelRequested` flag |
 | `/api/v1/worker/tasks/{taskExecutionId}/complete` | `POST` | Worker reports success + output JSON | Rejects stale `fencingToken` (`409`) |

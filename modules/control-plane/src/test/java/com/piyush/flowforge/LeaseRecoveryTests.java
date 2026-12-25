@@ -22,6 +22,7 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -355,6 +356,7 @@ class LeaseRecoveryTests {
 	private MvcTestResult post(UUID taskId, String action, String json) {
 		return mvc.post()
 			.uri("/api/v1/worker/tasks/{taskId}/" + action, taskId)
+			.header(HttpHeaders.AUTHORIZATION, TestcontainersConfiguration.basicAuth("worker"))
 			.contentType(MediaType.APPLICATION_JSON)
 			.content(json)
 			.exchange();

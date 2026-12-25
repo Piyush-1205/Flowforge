@@ -1,4 +1,4 @@
-# FlowForge Failure-Injection Report (Phase 5)
+# FlowForge Failure-Injection Report (Phases 5–6)
 
 This report covers how FlowForge behaves when parts of the system fail. Each scenario injects one failure into a running system: real control-plane and worker Spring contexts, a real PostgreSQL 16 and a real Kafka broker (Testcontainers). The test then asserts the reliability invariant from `PROJECT_BLUEPRINT.md` against PostgreSQL, which is the source of truth.
 
@@ -26,6 +26,8 @@ Recorded on 2026-12-26 on macOS 15.4 (Apple Silicon), Colima VM (2 vCPU, 4 GiB),
 
 A full `./mvnw verify -Pchaos` run (all 60 control-plane tests and 2 worker tests) also passed. In that run, `ChaosTests` took 24.6s including container start-up.
 
+Phase 6 added scenario 6 and changed scenario 2's injection (see below). The table above predates both changes. After Phase 6, a full `./mvnw verify -Pchaos` run (70 control-plane tests and 2 worker tests) passed, including all six chaos scenarios.
+
 ## Scenarios
 
 ### 1. Duplicate Kafka delivery
@@ -44,8 +46,8 @@ A full `./mvnw verify -Pchaos` run (all 60 control-plane tests and 2 worker test
 
 - **Invariant:** a task held by a dead worker is recovered after its lease expires and is finished by another worker.
 - **Injection:**
-  - Worker A, with `flowforge.worker.shutdown-grace=0s`, claims a task whose first attempt blocks forever.
-  - Once the task is `RUNNING`, A's context is closed. With zero grace, the task thread is interrupted immediately and nothing is reported, so A's heartbeats simply stop, as with a crash.
+  - Worker A, with `flowforge.worker.shutdown-grace=0s`, reaches the control plane through `PartitionProxy` and claims a task whose first attempt blocks forever.
+  - Once the task is `RUNNING`, the proxy is cut off and A's context is closed. Nothing A sends arrives, including the shutdown release from scenario 6, so its heartbeats simply stop, as with a crash.
   - Worker B then joins the same consumer group.
 - **Assertions:**
   - The workflow is `COMPLETED` with output `{"attempt": 2}`.
@@ -91,6 +93,15 @@ A full `./mvnw verify -Pchaos` run (all 60 control-plane tests and 2 worker test
   - Each task has exactly **one** `SUCCEEDED` attempt.
   - The execution has no unpublished outbox rows.
 - **Observed in the worker logs (runs 2–4):** the worker could not report a result while the control plane was down ("could not be reported; its lease expires and it is re-queued"). It also discarded a finished attempt after losing its lease ("attempt 1 finished after losing its lease; result discarded"). The new control plane's sweeper re-queued the work, and the chain completed. Whether `b` needs a second attempt depends on how the restart time compares with the handler time. The test therefore asserts the invariant (exactly one success per task), not a specific attempt count.
+
+### 6. Worker shutdown mid-task (Phase 6)
+
+- **Invariant:** a worker stopped while a task is still running releases the task when its drain period runs out, so the task is retried at once instead of waiting for the lease to expire.
+- **Injection:** worker A, with `flowforge.worker.shutdown-grace=200ms`, claims a task whose first attempt blocks forever. Its context is then closed normally.
+- **Assertions:**
+  - When `close()` returns, the task has exactly one attempt: `FAILED "worker shutting down"`, retryable.
+  - Worker B then completes the workflow with output `{"attempt": 2}`.
+- **Why it holds:** shutdown stops the Kafka consumer, waits for the grace period, then interrupts the task threads. An interrupted task reports a retryable failure with its fencing token before the worker exits (bounded by a 10s release timeout). If the report cannot be delivered, the lease still expires and scenario 2's recovery applies.
 
 ## Limitations
 

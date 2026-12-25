@@ -8,6 +8,7 @@ import {
   useAttempts,
   useCancelExecution,
   useExecution,
+  usePermissions,
   useRetryExecution,
   type TaskAttempt,
   type TaskExecution,
@@ -110,6 +111,7 @@ function Header({ execution, now, settled }: { execution: WorkflowExecution; now
   const [confirm, setConfirm] = useState<'cancel' | 'retry'>()
   const cancel = useCancelExecution()
   const retry = useRetryExecution()
+  const { canOperate } = usePermissions()
   const counts = execution.tasks.reduce<Partial<Record<TaskStatus, number>>>((acc, task) => ({ ...acc, [task.status]: (acc[task.status] ?? 0) + 1 }), {})
   const end = settled ? Date.parse(execution.updatedAt) : now
   const timeoutIn = execution.timeoutAt && execution.status === 'RUNNING' ? Date.parse(execution.timeoutAt) - now : undefined
@@ -169,12 +171,12 @@ function Header({ execution, now, settled }: { execution: WorkflowExecution; now
           </div>
         </div>
         <div className="flex gap-2">
-          {execution.status === 'RUNNING' && (
+          {canOperate && execution.status === 'RUNNING' && (
             <Button variant="danger" icon={Ban} onClick={() => setConfirm('cancel')}>
               Cancel
             </Button>
           )}
-          {execution.status === 'FAILED' && (
+          {canOperate && execution.status === 'FAILED' && (
             <Button variant="primary" icon={RotateCcw} onClick={() => setConfirm('retry')}>
               Retry workflow
             </Button>

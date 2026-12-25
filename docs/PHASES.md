@@ -127,9 +127,17 @@ Build FlowForge **one phase at a time**. Each phase is a self-contained vertical
   - Log and API response redaction filter for credentials, tokens, and secret keys.
   - `V5__create_audit_logs.sql` + immutable audit recording for publish, execute, cancel, manual retry, and admin actions.
   - Graceful shutdown for both Control Plane and Worker Runtime (stop polling, drain/release active leases within bounded window) + Spring Actuator `/actuator/health/liveness` and `/readiness`.
+- **Delivered (ADR-006):**
+  - HTTP Basic with bcrypt hashes from configuration (`flowforge.security.users.<name>.password-hash` / `.roles`). The worker authenticates as a `WORKER` account (`FLOWFORGE_WORKER_USERNAME` / `FLOWFORGE_WORKER_PASSWORD`). Only the `demo` profile ships well-known dev accounts (`<name>` / `flowforge-<name>` for `admin`, `operator`, `author`, `worker`).
+  - Role matrix: `WORKFLOW_AUTHOR` publishes, `OPERATOR` submits/cancels/retries, `ADMIN` does everything and reads `GET /api/v1/audit-logs`, `WORKER` reaches only `/api/v1/worker/**`, every user role can read. `GET /api/v1/me` returns the caller's roles. Idempotency keys are now scoped to the authenticated caller.
+  - 64 KB input/output caps (from Phases 2–3) plus a 1 MB request-body limit (`413`, `411` for bodies without `Content-Length`); Tomcat, Hikari and JDBC query timeouts.
+  - Responses mask values under secret-like keys (`flowforge.security.redacted-keys`) and `key=value` pairs in error text; the worker claim response is not masked, since the handler needs its real input. Log lines are masked by a Logback pattern in both apps.
+  - `V5__create_audit_logs.sql`: triggers reject `UPDATE`, `DELETE` and `TRUNCATE`. Entries are written in the same transaction as the action (`WORKFLOW_PUBLISHED`, `EXECUTION_STARTED`, `EXECUTION_CANCEL_REQUESTED`, `EXECUTION_RETRIED`).
+  - Worker shutdown stops consuming, drains for `flowforge.worker.shutdown-grace`, then interrupts remaining tasks and reports them as retryable `"worker shutting down"` failures. The control plane uses Spring's graceful shutdown (20 s per phase). Actuator exposes only `health`, with liveness/readiness probes on the control plane; the worker has no web server, so it has no probes.
+  - The console has a sign-in page, shows the user and roles, hides actions the user's roles do not allow, and adds an audit-log page for admins.
 - **Tests & Verification:**
   - Security integration tests verifying role enforcement (`401`/`403`), worker unable to call operator endpoints, user unable to call worker endpoints, secret redaction in logs/responses, and audit log persistence.
-  - Command: `./mvnw verify`
+  - Command: `./mvnw verify` (`./mvnw verify -Pchaos` adds the shutdown-release scenario).
 - **Suggested GitHub Commit:** `feat(security): add auth/RBAC, secret redaction, audit logs, and graceful shutdown`
 
 ---

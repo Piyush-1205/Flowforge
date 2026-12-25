@@ -34,8 +34,11 @@ public class ExecutionController {
 
 	private final ExecutionService service;
 
-	public ExecutionController(ExecutionService service) {
+	private final SecretRedactor redactor;
+
+	public ExecutionController(ExecutionService service, SecretRedactor redactor) {
 		this.service = service;
+		this.redactor = redactor;
 	}
 
 	@PostMapping("/executions")
@@ -47,13 +50,14 @@ public class ExecutionController {
 		}
 		Submission submission = service.submit(idempotencyKey, request.workflowName(), request.version(),
 				request.input());
+		WorkflowExecution execution = redactor.execution(submission.execution());
 		if (!submission.created()) {
-			return ResponseEntity.ok(submission.execution());
+			return ResponseEntity.ok(execution);
 		}
 		return ResponseEntity.created(ServletUriComponentsBuilder.fromCurrentRequest()
 			.path("/{id}")
-			.buildAndExpand(submission.execution().id())
-			.toUri()).body(submission.execution());
+			.buildAndExpand(execution.id())
+			.toUri()).body(execution);
 	}
 
 	/** Newest first, optionally filtered by workflow name and status. */
@@ -74,33 +78,33 @@ public class ExecutionController {
 	@GetMapping("/executions/{id}")
 	public ResponseEntity<WorkflowExecution> get(@PathVariable UUID id) {
 		WorkflowExecution execution = service.find(id).orElseThrow(ExecutionController::notFound);
-		return ResponseEntity.ok().eTag(String.valueOf(execution.version())).body(execution);
+		return ResponseEntity.ok().eTag(String.valueOf(execution.version())).body(redactor.execution(execution));
 	}
 
 	@GetMapping("/executions/{id}/attempts")
 	public List<TaskAttempt> attempts(@PathVariable UUID id) {
-		return service.findAttempts(id).orElseThrow(ExecutionController::notFound);
+		return service.findAttempts(id).orElseThrow(ExecutionController::notFound).stream().map(redactor::attempt).toList();
 	}
 
 	@PostMapping("/executions/{id}/cancel")
 	public WorkflowExecution cancel(@PathVariable UUID id,
 			@RequestHeader(name = "If-Match", required = false) String ifMatch) {
-		return service.cancel(id, ifMatch == null ? null : parseVersion(ifMatch));
+		return redactor.execution(service.cancel(id, ifMatch == null ? null : parseVersion(ifMatch)));
 	}
 
 	@PostMapping("/executions/{id}/retry")
 	public WorkflowExecution retry(@PathVariable UUID id) {
-		return service.resume(id);
+		return redactor.execution(service.resume(id));
 	}
 
 	@GetMapping("/tasks/failed")
 	public List<FailedTask> failedTasks(@RequestParam(required = false) String workflowName,
 			@RequestParam(defaultValue = "50") int limit, @RequestParam(defaultValue = "0") int offset) {
 		requireValidPage(limit, offset);
-		return service.findFailedTasks(workflowName, limit, offset);
+		return service.findFailedTasks(workflowName, limit, offset).stream().map(redactor::failedTask).toList();
 	}
 
-	private static void requireValidPage(int limit, int offset) {
+	static void requireValidPage(int limit, int offset) {
 		if (limit < 1 || limit > MAX_PAGE_SIZE || offset < 0) {
 			throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
 					"limit must be 1-" + MAX_PAGE_SIZE + " and offset must not be negative");

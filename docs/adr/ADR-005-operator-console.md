@@ -23,7 +23,7 @@ The blueprint deferred a "Full web Admin UI". After Phase 3 the engine has enoug
 - **Negative:** A second toolchain (Node) for contributors. Polling adds read load proportional to open browser tabs.
 
 ## Operational Impact
-- The console has no authentication of its own. Until Phase 6 adds user authentication and RBAC, run it only against local or trusted environments.
+- Since Phase 6 (ADR-006), the console signs in with the user's HTTP Basic credentials, kept in `sessionStorage` for the tab, and sends them with every API call. It hides actions the user's roles do not allow; the control plane still enforces every rule. Run the console only over HTTPS outside a local machine.
 
 ## Migration Plan
 - Ships after Phase 3. Phase 6 adds a login and forwards the user's credentials. Phase 7 links metrics and traces from the execution view.

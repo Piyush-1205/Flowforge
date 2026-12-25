@@ -5,6 +5,7 @@ import { toast } from 'sonner'
 import {
   ApiError,
   useHandlerTypes,
+  usePermissions,
   usePublishWorkflow,
   useSubmitExecution,
   useWorkflows,
@@ -70,7 +71,8 @@ export function Workflows() {
   const workflows = useWorkflows()
   const [seedState, setPublishSeed] = useState<WorkflowDefinition | 'blank'>()
   const [running, setRunning] = useState<WorkflowDefinition>()
-  const publishSeed = seedState ?? (params.has('publish') ? 'blank' : undefined)
+  const { canPublish, canOperate } = usePermissions()
+  const publishSeed = canPublish ? (seedState ?? (params.has('publish') ? 'blank' : undefined)) : undefined
   const closePublish = () => {
     setPublishSeed(undefined)
     if (params.has('publish')) {
@@ -98,9 +100,11 @@ export function Workflows() {
         title="Workflows"
         description="Immutable, versioned DAG definitions. Publishing a change creates a new version."
         actions={
-          <Button variant="primary" icon={Upload} onClick={() => setPublishSeed('blank')}>
-            Publish definition
-          </Button>
+          canPublish && (
+            <Button variant="primary" icon={Upload} onClick={() => setPublishSeed('blank')}>
+              Publish definition
+            </Button>
+          )
         }
       />
 
@@ -109,8 +113,12 @@ export function Workflows() {
           <EmptyState
             icon={Workflow}
             title="No workflow definitions"
-            description="Publish your first DAG. Start from a template to see fan-out, retries and cancellation in action."
-            action={<Button variant="primary" icon={WandSparkles} onClick={() => setPublishSeed('blank')}>Start from a template</Button>}
+            description={
+              canPublish
+                ? 'Publish your first DAG. Start from a template to see fan-out, retries and cancellation in action.'
+                : 'A workflow author has not published any definitions yet.'
+            }
+            action={canPublish && <Button variant="primary" icon={WandSparkles} onClick={() => setPublishSeed('blank')}>Start from a template</Button>}
           />
         </Card>
       ) : (
@@ -142,8 +150,8 @@ export function Workflows() {
             <DefinitionDetail
               key={`${selected.name}@${selected.version}`}
               definition={selected}
-              onRun={() => setRunning(selected)}
-              onNewVersion={() => setPublishSeed({ ...selected, version: nextVersion(selected.name) })}
+              onRun={canOperate ? () => setRunning(selected) : undefined}
+              onNewVersion={canPublish ? () => setPublishSeed({ ...selected, version: nextVersion(selected.name) }) : undefined}
             />
           ) : (
             <Skeleton className="h-[600px]" />
@@ -167,7 +175,8 @@ export function Workflows() {
   )
 }
 
-function DefinitionDetail({ definition, onRun, onNewVersion }: { definition: WorkflowDefinition; onRun: () => void; onNewVersion: () => void }) {
+/** `onRun` and `onNewVersion` are omitted when the user's role does not allow them. */
+function DefinitionDetail({ definition, onRun, onNewVersion }: { definition: WorkflowDefinition; onRun?: () => void; onNewVersion?: () => void }) {
   const [showJson, setShowJson] = useState(false)
   return (
     <div className="min-w-0 space-y-4">
@@ -184,12 +193,16 @@ function DefinitionDetail({ definition, onRun, onNewVersion }: { definition: Wor
             <Button size="sm" icon={Braces} onClick={() => setShowJson((v) => !v)}>
               {showJson ? 'Graph' : 'JSON'}
             </Button>
-            <Button size="sm" icon={Upload} onClick={onNewVersion}>
-              New version
-            </Button>
-            <Button size="sm" variant="primary" icon={Play} onClick={onRun}>
-              Run
-            </Button>
+            {onNewVersion && (
+              <Button size="sm" icon={Upload} onClick={onNewVersion}>
+                New version
+              </Button>
+            )}
+            {onRun && (
+              <Button size="sm" variant="primary" icon={Play} onClick={onRun}>
+                Run
+              </Button>
+            )}
           </>
         }
         bodyClassName={showJson ? 'p-5' : 'h-[420px]'}
