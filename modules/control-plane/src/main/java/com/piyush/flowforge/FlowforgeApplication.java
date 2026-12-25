@@ -1,5 +1,6 @@
 package com.piyush.flowforge;
 
+import com.piyush.flowforge.service.LifecycleEvents;
 import com.piyush.flowforge.taskspi.TaskDispatch;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.springframework.beans.factory.annotation.Value;
@@ -35,6 +36,13 @@ public class FlowforgeApplication {
 	NewTopic dispatchTopic(@Value("${flowforge.dispatcher.partitions}") int partitions,
 			@Value("${flowforge.dispatcher.replicas}") int replicas) {
 		return TopicBuilder.name(TaskDispatch.TOPIC).partitions(partitions).replicas(replicas).build();
+	}
+
+	/** Lifecycle events, keyed by workflow execution like the dispatch hints. */
+	@Bean
+	NewTopic eventsTopic(@Value("${flowforge.dispatcher.partitions}") int partitions,
+			@Value("${flowforge.dispatcher.replicas}") int replicas) {
+		return TopicBuilder.name(LifecycleEvents.TOPIC).partitions(partitions).replicas(replicas).build();
 	}
 
 }

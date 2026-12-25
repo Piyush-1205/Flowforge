@@ -69,6 +69,8 @@ class SecurityTests {
 		assertThat(fromConsole.statusCode()).isEqualTo(401);
 		assertThat(fromConsole.headers().firstValue("WWW-Authenticate")).isEmpty();
 
+		// admin signs in first, so the wrong password is checked after a cached successful verification.
+		assertThat(call("GET", "/api/v1/executions", "admin", null).statusCode()).isEqualTo(200);
 		HttpResponse<String> wrongPassword = send(request("GET", "/api/v1/executions", null, null)
 			.header("Authorization", "Basic YWRtaW46d3Jvbmc="));
 		assertThat(wrongPassword.statusCode()).isEqualTo(401);

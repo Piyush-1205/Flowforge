@@ -1,0 +1,13 @@
+# Scrapes a control plane running on the host (see compose.yaml, profile "observability").
+# The credentials are the demo profile's dev-only MONITORING account; use a real secret file elsewhere.
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: flowforge-control-plane
+    metrics_path: /actuator/prometheus
+    basic_auth:
+      username: prometheus
+      password: flowforge-prometheus
+    static_configs:
+      - targets: ["host.docker.internal:8080"]

@@ -235,6 +235,8 @@ States: `RUNNING -> COMPLETED | FAILED | TIMED_OUT | CANCELLING -> CANCELLED`, e
 | `/api/v1/executions/{id}/retry` | `POST` | Operator resume of a `FAILED` workflow | Re-runs failed/timed-out tasks with one extra attempt and their skipped dependents; `409` unless `FAILED` |
 | `/api/v1/tasks/failed` | `GET` | List exhausted / DLQ tasks for inspection | Paginated (`limit` ≤ 100, `offset`) & filterable by `workflowName` |
 | `/api/v1/me` | `GET` | Current user and roles | Any authenticated user |
+| `/v3/api-docs`, `/swagger-ui.html` | `GET` | OpenAPI 3 document and Swagger UI | Any user role |
+| `/actuator/prometheus` | `GET` | Prometheus scrape | `MONITORING` or `ADMIN` |
 | `/api/v1/audit-logs` | `GET` | Read the append-only audit trail, newest first | `ADMIN` only; paginated (`limit` ≤ 100, `offset`) |
 | `/api/v1/worker/tasks/{taskExecutionId}/claim` | `POST` | Worker claims task lease | Scoped worker auth; requires the hint's `dispatchGeneration`; returns `{task: {fencingToken, deadline, inputs…}, leaseMillis}`; `409 TASK_NOT_CLAIMABLE` |
 | `/api/v1/worker/tasks/{taskExecutionId}/heartbeat` | `POST` | Worker renews lease | Requires `fencingToken`; returns `cancelRequested` flag |
@@ -265,7 +267,6 @@ Lifecycle event envelope for `flowforge.events` (Phase 7):
   "eventType": "TASK_DISPATCHED",
   "schemaVersion": 1,
   "occurredAt": "2026-12-21T17:30:00Z",
-  "correlationId": "uuid",
   "workflowExecutionId": "uuid",
   "taskExecutionId": "uuid",
   "attempt": 1,
@@ -277,13 +278,15 @@ Lifecycle event envelope for `flowforge.events` (Phase 7):
 ```
 
 - Payloads stay small (metadata/references only; no secrets or large blobs in Kafka values or headers).
+- Event types: `WORKFLOW_STARTED`, `WORKFLOW_CANCEL_REQUESTED`, `WORKFLOW_RETRIED`, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`, `WORKFLOW_CANCELLED`, `WORKFLOW_TIMED_OUT`, `TASK_DISPATCHED`, `TASK_STARTED`, `TASK_SUCCEEDED`, `TASK_FAILED`, `TASK_TIMED_OUT`, `TASK_CANCELLED`, `TASK_RETRY_SCHEDULED`. Tasks skipped or cancelled in bulk before they started emit no task event; the workflow's terminal event covers them.
+- Correlation travels in the W3C `traceparent` Kafka header of both topics, not in the envelope. Its trace id equals `traceId` in the logs of both apps (ADR-007).
 
 ---
 
 ## 8. Security Requirements
 
 - Authenticate API callers and workers separately (scoped worker tokens/API keys vs. user/operator roles).
-- Roles: `WORKFLOW_AUTHOR`, `OPERATOR`, `ADMIN`, `WORKER`.
+- Roles: `WORKFLOW_AUTHOR`, `OPERATOR`, `ADMIN`, `WORKER`, plus `MONITORING` (metrics scrape only, ADR-007).
 - Validate `handlerType` against a registered allowlist; never execute dynamic code or shell strings from workflow definitions.
 - Enforce payload size limits (64 KB inline), pagination limits (max 100 items/page), and HTTP/DB timeouts.
 - Redact credentials, tokens, and configured secret keys from logs, traces, errors, and API responses.
@@ -293,8 +296,8 @@ Lifecycle event envelope for `flowforge.events` (Phase 7):
 
 ## 9. Observability and Operations
 
-- **Low-cardinality Prometheus metrics:** `workflow_executions_total{workflow,outcome}`, `task_executions_total{handler,outcome}`, `task_queue_wait_seconds`, `task_execution_seconds`, `task_retry_total`, `lease_expiration_total`, `stale_fencing_rejection_total`, `outbox_pending_count`, `oldest_outbox_age_seconds`. Never put `executionId`, `taskId`, or `userId` in metric labels.
-- **Structured JSON logging** with `correlationId`, `workflowExecutionId`, `taskExecutionId`, `attemptNumber`.
+- **Low-cardinality Prometheus metrics** (all prefixed `flowforge_`): `workflow_executions_total{workflow,outcome}`, `task_executions_total{handler,outcome}`, `task_queue_wait_seconds`, `task_execution_seconds`, `task_retry_total{handler}`, `lease_expiration_total{handler}`, `stale_fencing_rejection_total{operation}`, `outbox_pending_count`, `oldest_outbox_age_seconds`. Never put `executionId`, `taskId`, or `userId` in metric labels. Scraped from `/actuator/prometheus` by a `MONITORING` account.
+- **Structured JSON logging** (ECS) with `traceId`, `spanId`, `workflowExecutionId`, `taskExecutionId`, `attemptNumber`; string values are passed through a secret-masking customizer.
 - **OpenTelemetry trace propagation** across REST -> Outbox -> Kafka headers -> Worker -> Control Plane callback.
 - **Health & Graceful Shutdown:** Actuator `/actuator/health/liveness` and `/actuator/health/readiness`; workers stop consuming, finish or cleanly release active leases, and exit within a bounded drain timeout.
 

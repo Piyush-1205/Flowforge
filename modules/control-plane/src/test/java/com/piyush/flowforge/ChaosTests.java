@@ -319,7 +319,11 @@ class ChaosTests {
 
 	private static long unpublishedHints(ConfigurableApplicationContext app, UUID id) {
 		return app.getBean(JdbcClient.class)
-			.sql("SELECT count(*) FROM outbox_events WHERE message_key = :key AND published_at IS NULL")
+			.sql("""
+					SELECT count(*) FROM outbox_events
+					WHERE topic = :topic AND message_key = :key AND published_at IS NULL
+					""")
+			.param("topic", TaskDispatch.TOPIC)
 			.param("key", id.toString())
 			.query(Long.class)
 			.single();

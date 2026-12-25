@@ -152,7 +152,15 @@ Build FlowForge **one phase at a time**. Each phase is a self-contained vertical
   - `flowforge.events` lifecycle topic (workflow and task status changes, blueprint §7.2 envelope) written through the existing outbox (deferred from Phase 4).
   - OpenAPI 3 documentation (`springdoc-openapi`) + Prometheus/Grafana configs under `infra/`.
   - `tests/performance/` k6 benchmark scripts + `docs/BENCHMARK_REPORT.md` documenting environment specs and measured throughput + p50/p95/p99 latencies (never fabricated numbers).
+- **Delivered (ADR-007):**
+  - `flowforge_*` metrics: workflow/task outcome counters, queue-wait and attempt-duration histograms (computed by PostgreSQL from row timestamps), retry/lease-expiration/stale-fencing counters, and outbox backlog gauges. They are recorded after commit, labelled only by workflow, handler, outcome and operation, and scraped from `/actuator/prometheus` by the new `MONITORING` role.
+  - ECS JSON logs in both apps with `traceId`, `spanId`, `workflowExecutionId`, `taskExecutionId` and `attemptNumber`. A JSON customizer masks secret-like values, replacing the Phase 6 Logback pattern.
+  - One trace per execution: `V6__add_trace_context.sql` stores the submit request's `traceparent` on the execution and each outbox row. It travels as a Kafka header and is continued by the worker's listener, task thread and callbacks. OTLP span export is opt-in (`FLOWFORGE_OTLP_TRACING=true`).
+  - `flowforge.events` lifecycle events (7 workflow and 7 task types, blueprint §7.2) are written to the outbox in the transition's transaction.
+  - springdoc OpenAPI at `/v3/api-docs` and `/swagger-ui.html` (any user role). `docker compose --profile observability` adds Prometheus, Grafana (provisioned "FlowForge" dashboard) and Jaeger, configured under `infra/`.
+  - The k6 benchmark found two bottlenecks, both fixed: cached bcrypt verification (about 80 ms to 5 ms per request) and outbox draining per dispatcher tick. Measured ceiling: about 80 workflows/s on one laptop, limited by database connections.
 - **Tests & Verification:**
   - Verify `/actuator/prometheus` metric exposure (no high-cardinality labels) and run k6 baseline against Docker Compose stack.
+  - `ObservabilityTests`: one execution's traceparent, exact event sequence, Kafka headers and JSON log fields (with a masked secret) all agree; Prometheus access control and series; OpenAPI access.
   - Command: `./mvnw verify` + `k6 run tests/performance/workflow-load.js`
 - **Suggested GitHub Commit:** `feat(observability): add metrics, tracing, OpenAPI docs, and k6 benchmarks`

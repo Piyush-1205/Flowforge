@@ -19,6 +19,8 @@ public class TaskDispatcher {
 
 	private static final Logger log = LoggerFactory.getLogger(TaskDispatcher.class);
 
+	private static final int MAX_OUTBOX_BATCHES_PER_TICK = 10;
+
 	private final TaskLifecycleService lifecycle;
 
 	private final OutboxPublisher outbox;
@@ -36,7 +38,10 @@ public class TaskDispatcher {
 	public void dispatch() {
 		try {
 			lifecycle.dispatchReadyTasks(batchSize);
-			outbox.publishPending();
+			// Lifecycle events share the outbox, so one batch per tick falls behind under load; the cap keeps a
+			// backlog from starving the next dispatch.
+			for (int batch = 0; batch < MAX_OUTBOX_BATCHES_PER_TICK && outbox.publishPending() > 0; batch++) {
+			}
 		}
 		catch (RuntimeException ex) {
 			log.warn("Dispatch cycle failed; retried on the next tick: {}", ex.getMessage());

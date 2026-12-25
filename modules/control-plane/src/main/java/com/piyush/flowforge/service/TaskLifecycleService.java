@@ -38,6 +38,8 @@ public class TaskLifecycleService {
 
 	private final OutboxRepository outbox;
 
+	private final LifecycleEvents events;
+
 	private final JsonMapper jsonMapper;
 
 	private final Clock clock;
@@ -48,13 +50,14 @@ public class TaskLifecycleService {
 
 	private final RetryPolicy retryPolicy;
 
-	public TaskLifecycleService(ExecutionRepository executions, OutboxRepository outbox, JsonMapper jsonMapper,
-			Clock clock, @Value("${flowforge.lease.duration}") Duration leaseDuration,
+	public TaskLifecycleService(ExecutionRepository executions, OutboxRepository outbox, LifecycleEvents events,
+			JsonMapper jsonMapper, Clock clock, @Value("${flowforge.lease.duration}") Duration leaseDuration,
 			@Value("${flowforge.dispatch.timeout}") Duration dispatchTimeout,
 			@Value("${flowforge.retry.base-delay}") Duration retryBaseDelay,
 			@Value("${flowforge.retry.max-delay}") Duration retryMaxDelay) {
 		this.executions = executions;
 		this.outbox = outbox;
+		this.events = events;
 		this.jsonMapper = jsonMapper;
 		this.clock = clock;
 		this.leaseDuration = leaseDuration;
@@ -70,8 +73,8 @@ public class TaskLifecycleService {
 	public List<TaskDispatch> dispatchReadyTasks(int limit) {
 		List<TaskDispatch> dispatched = executions.dispatchReadyTasks(limit, clock.instant().plus(dispatchTimeout));
 		for (TaskDispatch dispatch : dispatched) {
-			outbox.insert(TaskDispatch.TOPIC, dispatch.workflowExecutionId().toString(),
-					jsonMapper.writeValueAsString(dispatch));
+			outbox.insert(TaskDispatch.TOPIC, dispatch.workflowExecutionId(), jsonMapper.writeValueAsString(dispatch));
+			events.taskDispatched(dispatch);
 		}
 		return dispatched;
 	}
@@ -80,16 +83,22 @@ public class TaskLifecycleService {
 	@Transactional
 	public Optional<TaskClaim> claim(UUID taskId, long dispatchGeneration, String workerId) {
 		Instant now = clock.instant();
-		return executions.claim(taskId, dispatchGeneration, workerId, now, now.plus(leaseDuration))
-			.map(task -> new TaskClaim(task, leaseDuration.toMillis()));
+		return executions.claim(taskId, dispatchGeneration, workerId, now, now.plus(leaseDuration)).map(claimed -> {
+			events.taskStarted(claimed);
+			return new TaskClaim(claimed.context(), leaseDuration.toMillis());
+		});
 	}
 
 	/** @return the renewed lease, or empty if the fencing token is stale and the worker must stop */
 	@Transactional
 	public Optional<Heartbeat> heartbeat(UUID taskId, long fencingToken) {
 		Instant leaseExpiresAt = clock.instant().plus(leaseDuration);
-		return executions.renewLease(taskId, fencingToken, leaseExpiresAt)
+		Optional<Heartbeat> heartbeat = executions.renewLease(taskId, fencingToken, leaseExpiresAt)
 			.map(status -> new Heartbeat(leaseExpiresAt, status == TaskStatus.CANCEL_REQUESTED));
+		if (heartbeat.isEmpty()) {
+			events.staleFencingToken("heartbeat");
+		}
+		return heartbeat;
 	}
 
 	/** @return false if the fencing token is stale; the task is left untouched */
@@ -99,7 +108,7 @@ public class TaskLifecycleService {
 		if (outputJson.getBytes(StandardCharsets.UTF_8).length > MAX_OUTPUT_BYTES) {
 			return fail(taskId, fencingToken, "output exceeds " + MAX_OUTPUT_BYTES + " bytes", false);
 		}
-		Optional<TaskState> task = lockOwnedTask(taskId, fencingToken);
+		Optional<TaskState> task = lockOwnedTask(taskId, fencingToken, "complete");
 		return task.isPresent() && finishAttempt(taskId, task.get(), TaskStatus.SUCCEEDED, outputJson, null, null, null);
 	}
 
@@ -110,7 +119,7 @@ public class TaskLifecycleService {
 	 */
 	@Transactional
 	public boolean fail(UUID taskId, long fencingToken, String errorMessage, boolean retryable) {
-		Optional<TaskState> locked = lockOwnedTask(taskId, fencingToken);
+		Optional<TaskState> locked = lockOwnedTask(taskId, fencingToken, "fail");
 		if (locked.isEmpty()) {
 			return false;
 		}
@@ -165,7 +174,9 @@ public class TaskLifecycleService {
 				}
 				else if (leaseExpired) {
 					TaskStatus outcome = task.attemptCount() < task.maxAttempts() ? TaskStatus.READY : TaskStatus.FAILED;
-					finishAttempt(taskId, task, outcome, null, "worker lease expired", true, null);
+					if (finishAttempt(taskId, task, outcome, null, "worker lease expired", true, null)) {
+						events.leaseExpired(task);
+					}
 				}
 			}
 			case CANCEL_REQUESTED -> {
@@ -178,18 +189,24 @@ public class TaskLifecycleService {
 		}
 	}
 
-	private Optional<TaskState> lockOwnedTask(UUID taskId, long fencingToken) {
-		return executions.lockTask(taskId)
+	private Optional<TaskState> lockOwnedTask(UUID taskId, long fencingToken, String operation) {
+		Optional<TaskState> owned = executions.lockTask(taskId)
 			.filter(task -> task.fencingToken() != null && task.fencingToken() == fencingToken)
 			.filter(task -> task.status() == TaskStatus.RUNNING || task.status() == TaskStatus.CANCEL_REQUESTED);
+		if (owned.isEmpty()) {
+			events.staleFencingToken(operation);
+		}
+		return owned;
 	}
 
 	private boolean finishAttempt(UUID taskId, TaskState task, TaskStatus outcome, String outputJson, String error,
 			Boolean retryable, Instant nextAttemptAt) {
-		if (!executions.finishAttempt(taskId, task.fencingToken(), task.status(), outcome, outputJson, error, retryable,
-				nextAttemptAt)) {
+		Optional<Duration> ran = executions.finishAttempt(taskId, task.fencingToken(), task.status(), outcome,
+				outputJson, error, retryable, nextAttemptAt);
+		if (ran.isEmpty()) {
 			return false;
 		}
+		events.attemptFinished(taskId, task, outcome, ran.get());
 		if (outcome == TaskStatus.SUCCEEDED) {
 			executions.promoteUnblockedTasks(task.executionId());
 		}
@@ -197,7 +214,9 @@ public class TaskLifecycleService {
 			executions.skipUnstartedTasks(task.executionId());
 		}
 		if (outcome.isTerminal()) {
-			executions.finishWorkflowIfAllTasksTerminal(task.executionId());
+			executions.finishWorkflowIfAllTasksTerminal(task.executionId())
+				.ifPresent(workflow -> events.workflowFinished(task.executionId(), workflow.workflowName(),
+						workflow.status()));
 		}
 		return true;
 	}

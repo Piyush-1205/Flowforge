@@ -19,6 +19,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -59,11 +60,15 @@ public class ExecutionRepository {
 		this.jsonMapper = jsonMapper;
 	}
 
-	public record WorkflowState(WorkflowStatus status, long version, Instant timeoutAt) {
+	public record WorkflowState(String workflowName, WorkflowStatus status, long version, Instant timeoutAt) {
 	}
 
-	public record TaskState(UUID executionId, TaskStatus status, int attemptCount, int maxAttempts, Long fencingToken,
-			Instant leaseExpiresAt, Instant deadlineAt, Instant nextAttemptAt) {
+	public record TaskState(UUID executionId, String handlerType, TaskStatus status, int attemptCount, int maxAttempts,
+			Long fencingToken, Instant leaseExpiresAt, Instant deadlineAt, Instant nextAttemptAt) {
+	}
+
+	/** A claimed attempt and how long the task waited between dispatch and claim. */
+	public record ClaimedTask(TaskContext context, Duration queueWait) {
 	}
 
 	// ---------------------------------------------------------------- creation and queries
@@ -73,13 +78,13 @@ public class ExecutionRepository {
 	 * transaction, which this insert waits for)
 	 */
 	public Optional<UUID> insertExecution(String callerId, String workflowName, int version, String idempotencyKey, String inputHash,
-			String inputJson, Integer timeoutSeconds, Instant now) {
+			String inputJson, Integer timeoutSeconds, Instant now, String traceParent) {
 		return jdbc.sql("""
 				INSERT INTO workflow_executions
 				    (workflow_name, workflow_version, status, caller_id, idempotency_key, input_hash, input_json,
-				     timeout_seconds, timeout_at)
+				     timeout_seconds, timeout_at, trace_parent)
 				VALUES (:name, :version, :status, :caller, :key, :hash, CAST(:input AS jsonb), :timeoutSeconds,
-				        CAST(:now AS timestamptz) + :timeoutSeconds * interval '1 second')
+				        CAST(:now AS timestamptz) + :timeoutSeconds * interval '1 second', :traceParent)
 				ON CONFLICT ON CONSTRAINT uq_workflow_executions_idempotency DO NOTHING
 				RETURNING id
 				""")
@@ -92,6 +97,7 @@ public class ExecutionRepository {
 			.param("input", inputJson)
 			.param("timeoutSeconds", timeoutSeconds, Types.INTEGER)
 			.param("now", timestamp(now))
+			.param("traceParent", traceParent, Types.VARCHAR)
 			.query(UUID.class)
 			.optional();
 	}
@@ -269,13 +275,15 @@ public class ExecutionRepository {
 	 * Starts a new attempt with a fresh, strictly increasing fencing token and a lease. Empty if the task is no longer
 	 * DISPATCHED under {@code dispatchGeneration} (another worker claimed it, or it was cancelled or re-dispatched).
 	 */
-	public Optional<TaskContext> claim(UUID taskId, long dispatchGeneration, String workerId, Instant now,
+	public Optional<ClaimedTask> claim(UUID taskId, long dispatchGeneration, String workerId, Instant now,
 			Instant leaseExpiresAt) {
 		TaskStatus.DISPATCHED.requireTransition(TaskStatus.RUNNING);
 		record Claimed(UUID executionId, String taskKey, String handlerType, int attempt, long fencingToken,
-				Instant deadline) {
+				Instant deadline, double queueWaitSeconds) {
 		}
+		// The CTE reads the row as it was before this update: updated_at is still the dispatch time.
 		Optional<Claimed> claimed = jdbc.sql("""
+				WITH dispatched AS (SELECT updated_at FROM task_executions WHERE id = :taskId)
 				UPDATE task_executions
 				SET status = 'RUNNING', attempt_count = attempt_count + 1,
 				    active_fencing_token = nextval('task_fencing_token_seq'),
@@ -283,7 +291,8 @@ public class ExecutionRepository {
 				    deadline_at = CAST(:now AS timestamptz) + timeout_seconds * interval '1 second',
 				    updated_at = now()
 				WHERE id = :taskId AND status = 'DISPATCHED' AND dispatch_generation = :generation
-				RETURNING workflow_execution_id, task_key, handler_type, attempt_count, active_fencing_token, deadline_at
+				RETURNING workflow_execution_id, task_key, handler_type, attempt_count, active_fencing_token, deadline_at,
+				          EXTRACT(EPOCH FROM now() - (SELECT updated_at FROM dispatched)) AS queue_wait_seconds
 				""")
 			.param("taskId", taskId)
 			.param("generation", dispatchGeneration)
@@ -291,7 +300,8 @@ public class ExecutionRepository {
 			.param("leaseExpiresAt", timestamp(leaseExpiresAt))
 			.query((rs, rowNum) -> new Claimed(rs.getObject("workflow_execution_id", UUID.class),
 					rs.getString("task_key"), rs.getString("handler_type"), rs.getInt("attempt_count"),
-					rs.getLong("active_fencing_token"), instant(rs, "deadline_at")))
+					rs.getLong("active_fencing_token"), instant(rs, "deadline_at"),
+					rs.getDouble("queue_wait_seconds")))
 			.optional();
 
 		return claimed.map(attempt -> {
@@ -324,8 +334,9 @@ public class ExecutionRepository {
 					dependencyOutputs.put(rs.getString("task_key"), readObject(rs.getString("output_json")));
 				});
 
-			return new TaskContext(attempt.executionId(), taskId, attempt.taskKey(), attempt.handlerType(),
-					attempt.attempt(), attempt.fencingToken(), attempt.deadline(), workflowInput, dependencyOutputs);
+			return new ClaimedTask(new TaskContext(attempt.executionId(), taskId, attempt.taskKey(),
+					attempt.handlerType(), attempt.attempt(), attempt.fencingToken(), attempt.deadline(), workflowInput,
+					dependencyOutputs), seconds(attempt.queueWaitSeconds()));
 		});
 	}
 
@@ -363,14 +374,15 @@ public class ExecutionRepository {
 			return Optional.empty();
 		}
 		return jdbc.sql("""
-				SELECT workflow_execution_id, status, attempt_count, max_attempts, active_fencing_token,
+				SELECT workflow_execution_id, handler_type, status, attempt_count, max_attempts, active_fencing_token,
 				       lease_expires_at, deadline_at, next_attempt_at
 				FROM task_executions WHERE id = :taskId
 				FOR UPDATE
 				""")
 			.param("taskId", taskId)
 			.query((rs, rowNum) -> new TaskState(rs.getObject("workflow_execution_id", UUID.class),
-					TaskStatus.valueOf(rs.getString("status")), rs.getInt("attempt_count"), rs.getInt("max_attempts"),
+					rs.getString("handler_type"), TaskStatus.valueOf(rs.getString("status")),
+					rs.getInt("attempt_count"), rs.getInt("max_attempts"),
 					rs.getObject("active_fencing_token", Long.class), instant(rs, "lease_expires_at"),
 					instant(rs, "deadline_at"), instant(rs, "next_attempt_at")))
 			.optional();
@@ -379,9 +391,9 @@ public class ExecutionRepository {
 	/**
 	 * Ends the current attempt. Only the holder of the active fencing token can do this, so a stale (zombie) worker
 	 * never changes state.
-	 * @return false if the token is stale or the task is no longer in {@code from}
+	 * @return how long the attempt ran, or empty if the token is stale or the task is no longer in {@code from}
 	 */
-	public boolean finishAttempt(UUID taskId, long fencingToken, TaskStatus from, TaskStatus outcome,
+	public Optional<Duration> finishAttempt(UUID taskId, long fencingToken, TaskStatus from, TaskStatus outcome,
 			String outputJson, String errorMessage, Boolean retryable, Instant nextAttemptAt) {
 		from.requireTransition(outcome);
 		int updated = jdbc.sql("""
@@ -398,23 +410,29 @@ public class ExecutionRepository {
 			.param("token", fencingToken)
 			.update();
 		if (updated == 0) {
-			return false;
+			return Optional.empty();
 		}
-		TaskStatus attemptStatus = switch (outcome) {
-			case SUCCEEDED, TIMED_OUT, CANCELLED -> outcome;
-			default -> TaskStatus.FAILED;
-		};
-		jdbc.sql("""
+		double seconds = jdbc.sql("""
 				UPDATE task_attempts SET status = :status, finished_at = now(), error_message = :error,
 				                         retryable = :retryable
 				WHERE fencing_token = :token
+				RETURNING EXTRACT(EPOCH FROM finished_at - started_at)
 				""")
-			.param("status", attemptStatus.name())
+			.param("status", attemptStatus(outcome).name())
 			.param("error", errorMessage, Types.VARCHAR)
 			.param("retryable", retryable, Types.BOOLEAN)
 			.param("token", fencingToken)
-			.update();
-		return true;
+			.query(Double.class)
+			.single();
+		return Optional.of(seconds(seconds));
+	}
+
+	/** How an attempt ended when its task moved to {@code taskOutcome}: re-queued or retrying attempts failed. */
+	public static TaskStatus attemptStatus(TaskStatus taskOutcome) {
+		return switch (taskOutcome) {
+			case SUCCEEDED, TIMED_OUT, CANCELLED -> taskOutcome;
+			default -> TaskStatus.FAILED;
+		};
 	}
 
 	/** Status-only transition for tasks without an active attempt (DISPATCHED or RETRY_WAIT back to READY). */
@@ -509,10 +527,13 @@ public class ExecutionRepository {
 	// ---------------------------------------------------------------- workflow transitions
 
 	public Optional<WorkflowState> lockWorkflow(UUID executionId) {
-		return jdbc.sql("SELECT status, version, timeout_at FROM workflow_executions WHERE id = :executionId FOR UPDATE")
+		return jdbc.sql("""
+				SELECT workflow_name, status, version, timeout_at FROM workflow_executions
+				WHERE id = :executionId FOR UPDATE
+				""")
 			.param("executionId", executionId)
-			.query((rs, rowNum) -> new WorkflowState(WorkflowStatus.valueOf(rs.getString("status")),
-					rs.getLong("version"), instant(rs, "timeout_at")))
+			.query((rs, rowNum) -> new WorkflowState(rs.getString("workflow_name"),
+					WorkflowStatus.valueOf(rs.getString("status")), rs.getLong("version"), instant(rs, "timeout_at")))
 			.optional();
 	}
 
@@ -544,8 +565,11 @@ public class ExecutionRepository {
 			.update() == 1;
 	}
 
-	/** RUNNING ends COMPLETED or FAILED, CANCELLING ends CANCELLED, once every task is terminal. */
-	public void finishWorkflowIfAllTasksTerminal(UUID executionId) {
+	/**
+	 * RUNNING ends COMPLETED or FAILED, CANCELLING ends CANCELLED, once every task is terminal.
+	 * @return the workflow with its terminal status, or empty if it did not finish now
+	 */
+	public Optional<WorkflowState> finishWorkflowIfAllTasksTerminal(UUID executionId) {
 		record Counts(long open, long unsuccessful) {
 		}
 		Counts counts = jdbc.sql("""
@@ -558,20 +582,25 @@ public class ExecutionRepository {
 			.query((rs, rowNum) -> new Counts(rs.getLong("open_tasks"), rs.getLong("unsuccessful_tasks")))
 			.single();
 		if (counts.open() > 0) {
-			return;
+			return Optional.empty();
 		}
-		WorkflowStatus current = jdbc.sql("SELECT status FROM workflow_executions WHERE id = :executionId")
+		WorkflowState current = jdbc.sql("""
+				SELECT workflow_name, status, version, timeout_at FROM workflow_executions WHERE id = :executionId
+				""")
 			.param("executionId", executionId)
-			.query((rs, rowNum) -> WorkflowStatus.valueOf(rs.getString("status")))
+			.query((rs, rowNum) -> new WorkflowState(rs.getString("workflow_name"),
+					WorkflowStatus.valueOf(rs.getString("status")), rs.getLong("version"), instant(rs, "timeout_at")))
 			.single();
-		WorkflowStatus outcome = switch (current) {
+		WorkflowStatus outcome = switch (current.status()) {
 			case RUNNING -> counts.unsuccessful() == 0 ? WorkflowStatus.COMPLETED : WorkflowStatus.FAILED;
 			case CANCELLING -> WorkflowStatus.CANCELLED;
 			default -> null;
 		};
-		if (outcome != null) {
-			transitionWorkflow(executionId, current, outcome);
+		if (outcome == null || !transitionWorkflow(executionId, current.status(), outcome)) {
+			return Optional.empty();
 		}
+		return Optional.of(new WorkflowState(current.workflowName(), outcome, current.version() + 1,
+				current.timeoutAt()));
 	}
 
 	// ---------------------------------------------------------------- sweeper candidates
@@ -603,6 +632,10 @@ public class ExecutionRepository {
 
 	private Map<String, Object> readObject(String json) {
 		return json == null ? null : jsonMapper.readValue(json, JSON_OBJECT);
+	}
+
+	private static Duration seconds(double seconds) {
+		return Duration.ofNanos(Math.round(seconds * 1_000_000_000));
 	}
 
 	private static OffsetDateTime timestamp(Instant instant) {

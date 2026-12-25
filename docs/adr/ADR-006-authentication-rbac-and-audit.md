@@ -1,7 +1,7 @@
 # ADR-006: HTTP Basic Authentication, Role-Based Access & Append-Only Audit Log
 
 - **Date:** 2026-12-26
-- **Status:** Accepted
+- **Status:** Accepted; amended by ADR-007 (`MONITORING` role, cached bcrypt verification, JSON log masking)
 
 ## Context
 Through Phase 5 every endpoint was anonymous. Any client could publish definitions, cancel executions, or call the worker endpoints and complete tasks with a valid fencing token. Phase 6 must separate operators from workers, record who did what, and keep secrets out of responses and logs, without adding infrastructure the MVP does not otherwise need.

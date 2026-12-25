@@ -42,6 +42,8 @@ public class ExecutionService {
 
 	private final AuditService audit;
 
+	private final LifecycleEvents events;
+
 	private final Clock clock;
 
 	private final int defaultMaxAttempts;
@@ -49,13 +51,14 @@ public class ExecutionService {
 	private final int defaultTaskTimeoutSeconds;
 
 	public ExecutionService(ExecutionRepository executions, WorkflowDefinitionRepository definitions,
-			JsonMapper jsonMapper, AuditService audit, Clock clock,
+			JsonMapper jsonMapper, AuditService audit, LifecycleEvents events, Clock clock,
 			@Value("${flowforge.tasks.default-max-attempts}") int defaultMaxAttempts,
 			@Value("${flowforge.tasks.default-timeout}") Duration defaultTaskTimeout) {
 		this.executions = executions;
 		this.definitions = definitions;
 		this.jsonMapper = jsonMapper;
 		this.audit = audit;
+		this.events = events;
 		this.clock = clock;
 		this.defaultMaxAttempts = defaultMaxAttempts;
 		this.defaultTaskTimeoutSeconds = Math.toIntExact(defaultTaskTimeout.toSeconds());
@@ -82,7 +85,7 @@ public class ExecutionService {
 
 		String caller = AuditService.actorId();
 		Optional<UUID> created = executions.insertExecution(caller, workflowName, version, idempotencyKey, inputHash,
-				inputJson, definition.timeoutSeconds(), clock.instant());
+				inputJson, definition.timeoutSeconds(), clock.instant(), events.currentTraceParent());
 		if (created.isEmpty()) {
 			UUID replayed = executions.findReplay(caller, workflowName, idempotencyKey, inputHash)
 				.orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT,
@@ -90,6 +93,8 @@ public class ExecutionService {
 			return new Submission(executions.find(replayed).orElseThrow(), false);
 		}
 		executions.insertTasks(created.get(), definition.tasks(), defaultMaxAttempts, defaultTaskTimeoutSeconds);
+		events.workflow(created.get(), "WORKFLOW_STARTED",
+				Map.of("workflowName", workflowName, "workflowVersion", version));
 		audit.record("EXECUTION_STARTED", "workflow_execution", created.get().toString(),
 				Map.of("workflowName", workflowName, "workflowVersion", version));
 		return new Submission(executions.find(created.get()).orElseThrow(), true);
@@ -113,8 +118,10 @@ public class ExecutionService {
 			throw new ResponseStatusException(HttpStatus.CONFLICT, "Workflow execution has already finished");
 		}
 		executions.transitionWorkflow(executionId, WorkflowStatus.RUNNING, WorkflowStatus.CANCELLING);
+		events.workflow(executionId, "WORKFLOW_CANCEL_REQUESTED", Map.of());
 		executions.stopUnfinishedTasks(executionId);
-		executions.finishWorkflowIfAllTasksTerminal(executionId);
+		executions.finishWorkflowIfAllTasksTerminal(executionId)
+			.ifPresent(finished -> events.workflowFinished(executionId, finished.workflowName(), finished.status()));
 		audit.record("EXECUTION_CANCEL_REQUESTED", "workflow_execution", executionId.toString(), Map.of());
 		return executions.find(executionId).orElseThrow();
 	}
@@ -128,6 +135,7 @@ public class ExecutionService {
 		executions.resumeWorkflow(executionId, clock.instant());
 		executions.resumeFailedTasks(executionId);
 		executions.promoteUnblockedTasks(executionId);
+		events.workflow(executionId, "WORKFLOW_RETRIED", Map.of());
 		audit.record("EXECUTION_RETRIED", "workflow_execution", executionId.toString(), Map.of());
 		return executions.find(executionId).orElseThrow();
 	}
@@ -144,6 +152,7 @@ public class ExecutionService {
 		if (workflow.isPresent() && workflow.get().status() == WorkflowStatus.RUNNING
 				&& workflow.get().timeoutAt() != null && !workflow.get().timeoutAt().isAfter(clock.instant())) {
 			executions.transitionWorkflow(executionId, WorkflowStatus.RUNNING, WorkflowStatus.TIMED_OUT);
+			events.workflowFinished(executionId, workflow.get().workflowName(), WorkflowStatus.TIMED_OUT);
 			executions.stopUnfinishedTasks(executionId);
 		}
 	}

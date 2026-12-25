@@ -5,9 +5,11 @@ import com.piyush.flowforge.taskspi.TaskClaim;
 import com.piyush.flowforge.taskspi.TaskContext;
 import com.piyush.flowforge.taskspi.TaskDispatch;
 import com.piyush.flowforge.taskspi.TaskHandler;
+import io.micrometer.context.ContextSnapshotFactory;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.scheduling.concurrent.CustomizableThreadFactory;
@@ -63,6 +65,8 @@ public class TaskWorker {
 	private final ScheduledExecutorService heartbeats = Executors
 		.newSingleThreadScheduledExecutor(new CustomizableThreadFactory("flowforge-heartbeat-"));
 
+	private final ContextSnapshotFactory snapshots = ContextSnapshotFactory.builder().build();
+
 	private final String workerId = "worker-" + UUID.randomUUID();
 
 	public TaskWorker(ControlPlaneClient controlPlane, List<TaskHandler> handlers, JsonMapper jsonMapper,
@@ -99,7 +103,8 @@ public class TaskWorker {
 			return;
 		}
 		try {
-			pool.execute(() -> {
+			// Carries the listener's trace (continued from the hint's traceparent header) onto the task thread.
+			pool.execute(snapshots.captureAll().wrap(() -> {
 				try {
 					run(dispatch);
 				}
@@ -110,7 +115,7 @@ public class TaskWorker {
 				finally {
 					freeSlots.release();
 				}
-			});
+			}));
 		}
 		catch (RejectedExecutionException ex) {
 			freeSlots.release();
@@ -127,6 +132,21 @@ public class TaskWorker {
 			return;
 		}
 		TaskContext context = claim.task();
+		MDC.put("workflowExecutionId", context.workflowExecutionId().toString());
+		MDC.put("taskExecutionId", context.taskExecutionId().toString());
+		MDC.put("attemptNumber", String.valueOf(context.attempt()));
+		try {
+			execute(claim);
+		}
+		finally {
+			MDC.remove("workflowExecutionId");
+			MDC.remove("taskExecutionId");
+			MDC.remove("attemptNumber");
+		}
+	}
+
+	private void execute(TaskClaim claim) {
+		TaskContext context = claim.task();
 		UUID taskId = context.taskExecutionId();
 		long token = context.fencingToken();
 		TaskHandler handler = handlers.get(context.handlerType());
@@ -142,7 +162,8 @@ public class TaskWorker {
 		AtomicBoolean executing = new AtomicBoolean(true);
 		long period = Math.max(claim.leaseMillis() / 3, 1);
 		ScheduledFuture<?> heartbeat = heartbeats.scheduleAtFixedRate(
-				() -> heartbeat(taskId, token, worker, executing), period, period, TimeUnit.MILLISECONDS);
+				snapshots.captureAll().wrap(() -> heartbeat(taskId, token, worker, executing)), period, period,
+				TimeUnit.MILLISECONDS);
 		try {
 			output = handler.execute(context);
 		}

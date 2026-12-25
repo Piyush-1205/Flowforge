@@ -26,8 +26,13 @@ import org.springframework.util.unit.DataSize;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * HTTP Basic over a stateless API (no session, no cookies, so no CSRF surface). Users and workers are separate
@@ -40,7 +45,10 @@ public class SecurityConfig {
 
 	public enum Role {
 
-		WORKFLOW_AUTHOR, OPERATOR, ADMIN, WORKER
+		WORKFLOW_AUTHOR, OPERATOR, ADMIN, WORKER,
+
+		/** Scrapes {@code /actuator/prometheus} and nothing else. */
+		MONITORING
 
 	}
 
@@ -74,6 +82,11 @@ public class SecurityConfig {
 				.permitAll()
 				.requestMatchers("/error")
 				.permitAll()
+				.requestMatchers(HttpMethod.GET, "/actuator/prometheus")
+				.hasAnyRole("MONITORING", "ADMIN")
+				.requestMatchers(HttpMethod.GET, "/v3/api-docs", "/v3/api-docs/**", "/swagger-ui.html",
+						"/swagger-ui/**")
+				.hasAnyRole(USER_ROLES)
 				.requestMatchers("/api/v1/worker/**")
 				.hasRole("WORKER")
 				.requestMatchers(HttpMethod.POST, "/api/v1/workflows")
@@ -106,9 +119,36 @@ public class SecurityConfig {
 		}).toList());
 	}
 
+	/**
+	 * bcrypt, with successful checks remembered as SHA-256(hash, password) so each client pays the bcrypt cost once
+	 * per process instead of on every request (ADR-007). Failed checks are never cached and always pay full bcrypt, and
+	 * only a correct password can add an entry, so the set holds at most one entry per account.
+	 */
 	@Bean
 	PasswordEncoder passwordEncoder() {
-		return new BCryptPasswordEncoder();
+		Set<String> verified = ConcurrentHashMap.newKeySet();
+		return new BCryptPasswordEncoder() {
+			@Override
+			protected boolean matchesNonNull(String rawPassword, String encodedPassword) {
+				String key = sha256(encodedPassword + '\0' + rawPassword);
+				if (verified.contains(key)) {
+					return true;
+				}
+				boolean matches = super.matchesNonNull(rawPassword, encodedPassword);
+				if (matches) {
+					verified.add(key);
+				}
+				return matches;
+			}
+		};
+	}
+
+	private static String sha256(String value) {
+		try {
+			return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
+		} catch (NoSuchAlgorithmException e) {
+			throw new IllegalStateException(e);
+		}
 	}
 
 	/**
