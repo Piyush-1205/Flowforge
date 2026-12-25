@@ -76,7 +76,7 @@ Build FlowForge **one phase at a time**. Each phase is a self-contained vertical
 
 - **Goal:** Make the Phase 1–3 behaviour visible: live DAG state, attempt timeline, dead letters, and cancel/retry through the public API.
 - **Deliverables:** `frontend/` (React + Vite), bounded list/stats endpoints (`GET /api/v1/workflows`, `/workflows/handler-types`, `/executions`, `/executions/stats`), `demo` profile with `delay` and `chaos` handlers, `compose.yaml` for local PostgreSQL.
-- **Run:** `docker compose up -d`, `./mvnw spring-boot:run -Dspring-boot.run.profiles=demo`, then `cd frontend && npm install && npm run dev` (http://localhost:5173).
+- **Run:** see `frontend/README.md` (from Phase 4 the demo also needs a worker process).
 - **Verification:** `./mvnw test`, `npm run build`, `npm run lint`.
 - **Suggested GitHub Commit:** `feat(ui): add operator console with live DAG, attempt timeline and operator actions`
 
@@ -87,13 +87,14 @@ Build FlowForge **one phase at a time**. Each phase is a self-contained vertical
 - **Goal:** Separate the standalone worker process and wire Kafka dispatch via the transactional outbox pattern.
 - **Deliverables:**
   - Refactor Maven build into 3 clean modules: `modules/task-spi`, `modules/control-plane`, `modules/worker-runtime` (with root aggregator `pom.xml`).
-  - `V3__create_outbox_events.sql` with partial index `WHERE published_at IS NULL`.
-  - Transactional outbox insertion when tasks become `DISPATCHED` + batched outbox publisher (`FOR UPDATE SKIP LOCKED`) emitting versioned Kafka envelopes (`flowforge.tasks.dispatch`, `flowforge.events`).
-  - Standalone `worker-runtime` Spring Boot app: consumes Kafka dispatch hints, claims lease via Control Plane HTTP API, runs `TaskHandler` in bounded pool, heartbeats at `leaseDuration / 3`, reports outcome with `fencing_token`. Zero direct PostgreSQL dependency in `worker-runtime`.
-  - `infra/docker-compose.yml` running PostgreSQL 16 + Kafka (KRaft).
+  - `V4__create_outbox_events.sql` (V3 is Phase 3's lease migration) with partial index `WHERE published_at IS NULL`, plus `task_executions.dispatch_generation`.
+  - Transactional outbox insertion when tasks become `DISPATCHED` + batched outbox publisher (`FOR UPDATE SKIP LOCKED`) emitting versioned dispatch hints to `flowforge.tasks.dispatch`. A claim must present the hint's `dispatchGeneration`. The `flowforge.events` lifecycle topic is deferred to Phase 7, since nothing consumes it yet.
+  - Standalone `worker-runtime` Spring Boot app: consumes Kafka dispatch hints, claims lease via Control Plane HTTP API, runs `TaskHandler` in bounded pool, heartbeats at `leaseDuration / 3`, reports outcome with `fencing_token`. Zero direct PostgreSQL dependency in `worker-runtime`. The in-process runner is removed: workers are the only execution path.
+  - Root `compose.yaml` running PostgreSQL 16 + Kafka (KRaft).
+- **Run:** `docker compose up -d` and `./mvnw package -DskipTests`, then `java -jar modules/control-plane/target/control-plane-0.0.1-SNAPSHOT.jar --spring.profiles.active=demo` and, in a second terminal, `java -jar modules/worker-runtime/target/worker-runtime-0.0.1-SNAPSHOT-exec.jar --spring.profiles.active=demo`.
 - **Tests & Verification:**
-  - End-to-end Testcontainers test (PostgreSQL + Kafka) running Control Plane and Worker Runtime together across a fan-out/fan-in workflow.
-  - ArchUnit / Maven dependency check proving `worker-runtime` does not depend on `control-plane` or PostgreSQL drivers.
+  - End-to-end Testcontainers tests (PostgreSQL + Kafka) running Control Plane and Worker Runtime together (worker started in-JVM, communicating only over HTTP and Kafka) across fan-out/fan-in, retry, cancellation and control-plane restart.
+  - Maven Enforcer (`bannedDependencies`) + ArchUnit proving `worker-runtime` does not depend on `control-plane`, JDBC or PostgreSQL drivers.
   - Command: `./mvnw verify`
 - **Suggested GitHub Commit:** `feat(distributed): split worker runtime and add transactional outbox with Kafka dispatch`
 
@@ -123,7 +124,7 @@ Build FlowForge **one phase at a time**. Each phase is a self-contained vertical
   - Separate authentication for API users/operators vs. scoped worker tokens (roles: `WORKFLOW_AUTHOR`, `OPERATOR`, `ADMIN`, `WORKER`).
   - Input/output payload size enforcement (64 KB inline), pagination cap (max 100), and HTTP/DB request timeouts.
   - Log and API response redaction filter for credentials, tokens, and secret keys.
-  - `V4__create_audit_logs.sql` + immutable audit recording for publish, execute, cancel, manual retry, and admin actions.
+  - `V5__create_audit_logs.sql` + immutable audit recording for publish, execute, cancel, manual retry, and admin actions.
   - Graceful shutdown for both Control Plane and Worker Runtime (stop polling, drain/release active leases within bounded window) + Spring Actuator `/actuator/health/liveness` and `/readiness`.
 - **Tests & Verification:**
   - Security integration tests verifying role enforcement (`401`/`403`), worker unable to call operator endpoints, user unable to call worker endpoints, secret redaction in logs/responses, and audit log persistence.
@@ -139,6 +140,7 @@ Build FlowForge **one phase at a time**. Each phase is a self-contained vertical
   - Micrometer/Prometheus low-cardinality metrics (execution counts, queue wait & execution duration histograms, retries, lease expirations, stale fencing rejections, outbox lag).
   - Structured JSON logs (Logback) with MDC `correlationId`, `workflowExecutionId`, `taskExecutionId`, `attemptNumber`.
   - OpenTelemetry trace propagation across REST -> Outbox -> Kafka headers -> Worker -> Control Plane callback.
+  - `flowforge.events` lifecycle topic (workflow and task status changes, blueprint §7.2 envelope) written through the existing outbox (deferred from Phase 4).
   - OpenAPI 3 documentation (`springdoc-openapi`) + Prometheus/Grafana configs under `infra/`.
   - `tests/performance/` k6 benchmark scripts + `docs/BENCHMARK_REPORT.md` documenting environment specs and measured throughput + p50/p95/p99 latencies (never fabricated numbers).
 - **Tests & Verification:**

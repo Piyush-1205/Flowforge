@@ -28,4 +28,4 @@ Updating PostgreSQL and sending a Kafka message in separate non-transactional st
 
 ## Migration Plan
 - Phases 2–3 run scheduling and recovery purely against PostgreSQL.
-- Phase 4 adds `V3__create_outbox_events.sql`, the outbox publisher, and the Kafka-consuming `worker-runtime`.
+- Phase 4 adds `V4__create_outbox_events.sql`, the outbox publisher, and the Kafka-consuming `worker-runtime`. A claim must present the hint's `dispatchGeneration`, so a hint from an earlier dispatch cannot claim a later one.

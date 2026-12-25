@@ -150,7 +150,7 @@ PENDING
   └─> SKIPPED             (upstream dependency FAILED/TIMED_OUT/CANCELLED under fail-fast)
 
 READY
-  ├─> DISPATCHED          (outbox dispatch row committed atomically; in-process runner claim before Phase 4)
+  ├─> DISPATCHED          (dispatch_generation incremented and outbox hint row written in the same transaction)
   ├─> SKIPPED             (another task FAILED under fail-fast before this one was dispatched)
   └─> CANCELLED           (workflow cancelled before dispatch)
 
@@ -234,14 +234,28 @@ States: `RUNNING -> COMPLETED | FAILED | TIMED_OUT | CANCELLING -> CANCELLED`, e
 | `/api/v1/executions/{id}/cancel` | `POST` | Request workflow cancellation | Optional `If-Match` with the execution `version` (the `GET` ETag), `412` on mismatch; idempotent |
 | `/api/v1/executions/{id}/retry` | `POST` | Operator resume of a `FAILED` workflow | Re-runs failed/timed-out tasks with one extra attempt and their skipped dependents; `409` unless `FAILED` |
 | `/api/v1/tasks/failed` | `GET` | List exhausted / DLQ tasks for inspection | Paginated (`limit` ≤ 100, `offset`) & filterable by `workflowName` |
-| `/api/v1/worker/tasks/{taskExecutionId}/claim` | `POST` | Worker claims task lease | Scoped worker auth; returns `fencingToken`, attempt `deadline` and task inputs; `409 TASK_NOT_CLAIMABLE` |
+| `/api/v1/worker/tasks/{taskExecutionId}/claim` | `POST` | Worker claims task lease | Scoped worker auth; requires the hint's `dispatchGeneration`; returns `{task: {fencingToken, deadline, inputs…}, leaseMillis}`; `409 TASK_NOT_CLAIMABLE` |
 | `/api/v1/worker/tasks/{taskExecutionId}/heartbeat` | `POST` | Worker renews lease | Requires `fencingToken`; returns `cancelRequested` flag |
 | `/api/v1/worker/tasks/{taskExecutionId}/complete` | `POST` | Worker reports success + output JSON | Rejects stale `fencingToken` (`409`) |
 | `/api/v1/worker/tasks/{taskExecutionId}/fail` | `POST` | Worker reports failure + retryable flag | Rejects stale `fencingToken` (`409`) |
 
 ### 7.2 Kafka Event Envelope
 
-Topic naming: `flowforge.tasks.dispatch` (thin dispatch hints, partitioned by `workflowExecutionId`) and `flowforge.events` (lifecycle events).
+Topic naming: `flowforge.tasks.dispatch` (thin dispatch hints, partitioned by `workflowExecutionId`) and `flowforge.events` (lifecycle events, Phase 7).
+
+Dispatch hint (`TaskDispatch` in `task-spi`, shipped in Phase 4). It carries no input or state; the worker claims the task and the control plane decides:
+
+```json
+{
+  "version": 1,
+  "taskExecutionId": "uuid",
+  "workflowExecutionId": "uuid",
+  "handlerType": "echo",
+  "dispatchGeneration": 1
+}
+```
+
+Lifecycle event envelope for `flowforge.events` (Phase 7):
 
 ```json
 {
@@ -343,12 +357,13 @@ flowforge/
 ```text
 flowforge/
   docs/
+  frontend/            (operator console, ADR-005)
   modules/
-    task-spi/
-    control-plane/
-    worker-runtime/
+    task-spi/          (TaskHandler, TaskContext, TaskDispatch, TaskClaim — plain Java)
+    control-plane/     (API, services, repositories, dispatcher, sweeper, Flyway)
+    worker-runtime/    (Kafka listener, control-plane client, handlers)
+  compose.yaml         (PostgreSQL + Kafka for local runs)
   infra/
-    docker-compose.yml
     prometheus/
     grafana/
   tests/

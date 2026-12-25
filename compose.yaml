@@ -1,4 +1,4 @@
-# Local development database only; the default password is for this loopback-bound container.
+# Local development infrastructure only; the default password is for this loopback-bound container.
 services:
   postgres:
     image: postgres:16-alpine
@@ -10,6 +10,12 @@ services:
       - "127.0.0.1:5432:5432"
     volumes:
       - flowforge-postgres:/var/lib/postgresql/data
+
+  # Single-node KRaft broker; its default listener advertises localhost:9092 for clients on this machine.
+  kafka:
+    image: apache/kafka:3.8.0
+    ports:
+      - "127.0.0.1:9092:9092"
 
 volumes:
   flowforge-postgres:
