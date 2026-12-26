@@ -86,7 +86,7 @@ export function PageHeader({ title, description, actions }: { title: ReactNode; 
   )
 }
 
-function Badge({ meta, size = 'md' }: { meta: StatusMeta; size?: 'sm' | 'md' }) {
+export function StatusBadge({ meta, size = 'md' }: { meta: StatusMeta; size?: 'sm' | 'md' }) {
   const tone = TONES[meta.tone]
   const Icon = meta.icon
   return (
@@ -105,11 +105,11 @@ function Badge({ meta, size = 'md' }: { meta: StatusMeta; size?: 'sm' | 'md' }) 
 }
 
 export const TaskStatusBadge = ({ status, size }: { status: TaskStatus; size?: 'sm' | 'md' }) => (
-  <Badge meta={TASK_STATUS[status]} size={size} />
+  <StatusBadge meta={TASK_STATUS[status]} size={size} />
 )
 
 export const WorkflowStatusBadge = ({ status, size }: { status: WorkflowStatus; size?: 'sm' | 'md' }) => (
-  <Badge meta={WORKFLOW_STATUS[status]} size={size} />
+  <StatusBadge meta={WORKFLOW_STATUS[status]} size={size} />
 )
 
 /** Stacked bar of succeeded / failed / active / remaining tasks. */
@@ -270,7 +270,7 @@ export function Modal({
         aria-modal="true"
         aria-labelledby={titleId}
         className={cn(
-          'animate-pop-in relative w-full rounded-2xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900',
+          'animate-pop-in relative w-full rounded-2xl border border-zinc-200 bg-white shadow-2xl shadow-zinc-950/20 dark:border-zinc-700/70 dark:bg-zinc-900 dark:shadow-black/50',
           wide === 'xl' ? 'max-w-6xl' : wide ? 'max-w-3xl' : 'max-w-lg',
         )}
       >

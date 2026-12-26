@@ -1,5 +1,6 @@
 import {
   Ban,
+  CircleAlert,
   CircleCheck,
   CircleDashed,
   CircleDot,
@@ -12,11 +13,12 @@ import {
   Send,
   SkipForward,
   Timer,
+  Unplug,
   type LucideIcon,
 } from 'lucide-react'
 import { clsx } from 'clsx'
 import { createContext, useContext, useEffect, useEffectEvent, useState } from 'react'
-import type { TaskStatus, WorkflowDefinition, WorkflowStatus } from './api'
+import type { TaskAttempt, TaskExecution, TaskStatus, WorkflowDefinition, WorkflowStatus } from './api'
 
 export const cn = clsx
 
@@ -36,7 +38,7 @@ export function useNow(intervalMs = 1000) {
   return now
 }
 
-export type Tone = 'slate' | 'sky' | 'indigo' | 'blue' | 'amber' | 'orange' | 'emerald' | 'rose' | 'fuchsia' | 'zinc'
+export type Tone = 'slate' | 'sky' | 'indigo' | 'blue' | 'amber' | 'orange' | 'emerald' | 'rose' | 'zinc'
 
 /** Full class strings per tone so Tailwind can see them at build time. */
 export const TONES: Record<Tone, { badge: string; dot: string; border: string; bar: string; text: string }> = {
@@ -96,13 +98,6 @@ export const TONES: Record<Tone, { badge: string; dot: string; border: string; b
     bar: 'bg-rose-500',
     text: 'text-rose-600 dark:text-rose-400',
   },
-  fuchsia: {
-    badge: 'bg-fuchsia-500/10 text-fuchsia-700 ring-fuchsia-500/25 dark:text-fuchsia-300',
-    dot: 'bg-fuchsia-500',
-    border: 'border-fuchsia-500/70',
-    bar: 'bg-fuchsia-500',
-    text: 'text-fuchsia-600 dark:text-fuchsia-400',
-  },
   zinc: {
     badge: 'bg-zinc-500/10 text-zinc-600 ring-zinc-500/25 dark:text-zinc-400',
     dot: 'bg-zinc-400',
@@ -114,25 +109,111 @@ export const TONES: Record<Tone, { badge: string; dot: string; border: string; b
 
 export type StatusMeta = { label: string; tone: Tone; icon: LucideIcon; live?: boolean; description: string }
 
+// Indigo is reserved for selection and primary actions; green, amber and red carry system state.
 export const TASK_STATUS: Record<TaskStatus, StatusMeta> = {
-  PENDING: { label: 'Pending', tone: 'slate', icon: Clock, description: 'Waiting for dependencies' },
-  READY: { label: 'Ready', tone: 'sky', icon: CircleDot, description: 'Dependencies met; waiting for a worker' },
-  DISPATCHED: { label: 'Dispatched', tone: 'indigo', icon: Send, live: true, description: 'Handed to a worker; not yet claimed' },
-  RUNNING: { label: 'Running', tone: 'blue', icon: LoaderCircle, live: true, description: 'Claimed under a lease' },
-  RETRY_WAIT: { label: 'Retry wait', tone: 'amber', icon: Hourglass, live: true, description: 'Backing off before the next attempt' },
+  PENDING: { label: 'Pending', tone: 'slate', icon: Clock, description: 'Waiting for prerequisites to succeed' },
+  READY: { label: 'Ready', tone: 'sky', icon: CircleDot, description: 'Prerequisites met; waiting to be dispatched' },
+  DISPATCHED: { label: 'Dispatched', tone: 'sky', icon: Send, live: true, description: 'Handed to a worker; not yet claimed' },
+  RUNNING: { label: 'Running', tone: 'blue', icon: LoaderCircle, live: true, description: 'Claimed by a worker under a lease' },
+  RETRY_WAIT: { label: 'Waiting to retry', tone: 'amber', icon: Hourglass, live: true, description: 'An attempt failed; backing off before the next one' },
   CANCEL_REQUESTED: { label: 'Cancelling', tone: 'orange', icon: CirclePause, live: true, description: 'Worker asked to stop' },
   SUCCEEDED: { label: 'Succeeded', tone: 'emerald', icon: CircleCheck, description: 'Completed with output' },
   FAILED: { label: 'Failed', tone: 'rose', icon: CircleX, description: 'Permanent failure or attempts exhausted' },
-  TIMED_OUT: { label: 'Timed out', tone: 'fuchsia', icon: Timer, description: 'Attempt exceeded its deadline' },
+  TIMED_OUT: { label: 'Timed out', tone: 'rose', icon: Timer, description: 'Attempt exceeded its deadline' },
   CANCELLED: { label: 'Cancelled', tone: 'zinc', icon: Ban, description: 'Stopped by cancellation or timeout' },
-  SKIPPED: { label: 'Skipped', tone: 'zinc', icon: SkipForward, description: 'Never ran because an upstream task failed' },
+  SKIPPED: { label: 'Skipped', tone: 'zinc', icon: SkipForward, description: 'Never ran because a prerequisite did not succeed' },
+}
+
+// The control plane records every attempt that did not end the task as FAILED (see ExecutionRepository.attemptStatus);
+// a lost lease is FAILED with this message.
+const LEASE_EXPIRED = 'worker lease expired'
+const WILL_RETRY: ReadonlySet<TaskStatus> = new Set(['RETRY_WAIT', 'READY', 'DISPATCHED', 'RUNNING'])
+
+/** How an attempt ended, read together with the run: whether a FAILED attempt was followed by another one. */
+export function attemptOutcome(attempt: TaskAttempt, attempts: TaskAttempt[], taskStatus?: TaskStatus): StatusMeta {
+  if (attempt.status !== 'FAILED') return TASK_STATUS[attempt.status]
+  const retried = attempts.some((a) => a.taskKey === attempt.taskKey && a.attemptNumber > attempt.attemptNumber)
+  const willRetry = !retried && taskStatus !== undefined && WILL_RETRY.has(taskStatus)
+  if (attempt.errorMessage === LEASE_EXPIRED) {
+    return retried || willRetry
+      ? { label: 'Lease expired, requeued', tone: 'amber', icon: Unplug, description: 'The worker stopped heartbeating; the task was requeued for another attempt' }
+      : { label: 'Lease expired', tone: 'rose', icon: Unplug, description: 'The worker stopped heartbeating and no attempts were left' }
+  }
+  if (retried) return { label: 'Failed, retried', tone: 'amber', icon: CircleAlert, description: 'Failed; the task was given another attempt' }
+  if (willRetry) return { label: 'Failed, will retry', tone: 'amber', icon: CircleAlert, description: 'Failed with a retryable error; another attempt is scheduled' }
+  return { ...TASK_STATUS.FAILED, description: attempt.retryable === false ? 'Failed with an error the handler marked as not retryable' : 'Failed with no attempts left' }
+}
+
+export const isFailedAttempt = (attempt: TaskAttempt) => attempt.status === 'FAILED' || attempt.status === 'TIMED_OUT'
+
+/** The wait after an ended attempt. Named lease recovery only when the attempt's error says so. */
+export const gapLabel = (previous: TaskAttempt) => (previous.errorMessage === LEASE_EXPIRED ? 'Requeued after lease loss' : 'Wait before next attempt')
+
+/** The failed attempt that ended first. It is the earliest recorded failure, not necessarily the root cause. */
+export function earliestFailure(attempts: TaskAttempt[]): TaskAttempt | undefined {
+  const end = (attempt: TaskAttempt) => Date.parse(attempt.finishedAt ?? attempt.startedAt)
+  return attempts.filter(isFailedAttempt).sort((a, b) => end(a) - end(b))[0]
+}
+
+/**
+ * Plain-language reason for a task's current state, plus the task keys it refers to (unfinished prerequisites
+ * for a pending task, failed ones for a skipped task). `attempts` are this task's, oldest first.
+ */
+export function explainTask(task: TaskExecution, tasks: TaskExecution[], attempts: TaskAttempt[], now: number): { summary: string; keys: string[] } {
+  const byKey = new Map(tasks.map((t) => [t.key, t]))
+  const deps = task.dependsOn.flatMap((key) => byKey.get(key) ?? [])
+  const last = attempts.at(-1)
+  const n = task.attemptCount
+  const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`
+  switch (task.status) {
+    case 'PENDING': {
+      const open = deps.filter((dep) => dep.status !== 'SUCCEEDED')
+      return open.length
+        ? { summary: `Waiting on ${open.length} of ${plural(deps.length, 'prerequisite')} to succeed.`, keys: open.map((dep) => dep.key) }
+        : { summary: 'Every prerequisite succeeded; the task becomes ready on its next transition.', keys: [] }
+    }
+    case 'READY':
+      return { summary: `${deps.length ? 'Every prerequisite succeeded.' : 'Root task.'} Waiting for a dispatch hint to reach a worker.`, keys: [] }
+    case 'DISPATCHED':
+      return { summary: 'A dispatch hint was published; no worker has claimed it yet. The sweeper re-dispatches it if the claim window passes.', keys: [] }
+    case 'RUNNING':
+      return {
+        summary: `Attempt #${n} has been running${last?.workerId ? ` on ${last.workerId}` : ''} for ${formatDuration(now - Date.parse(last?.startedAt ?? new Date(now).toISOString()))}.`,
+        keys: [],
+      }
+    case 'RETRY_WAIT': {
+      const at = task.nextAttemptAt ? Date.parse(task.nextAttemptAt) : undefined
+      const failed = `Attempt #${n} of ${task.maxAttempts} failed with a retryable error.`
+      if (at === undefined) return { summary: `${failed} Waiting to retry.`, keys: [] }
+      return at > now
+        ? { summary: `${failed} Attempt #${n + 1} becomes eligible in ${formatDuration(at - now)}.`, keys: [] }
+        : { summary: `${failed} Eligible for retry; waiting for the scheduler to dispatch attempt #${n + 1}.`, keys: [] }
+    }
+    case 'SKIPPED': {
+      const blocked = deps.filter((dep) => dep.status !== 'SUCCEEDED')
+      return { summary: `Never ran because ${plural(blocked.length, 'prerequisite')} did not succeed.`, keys: blocked.map((dep) => dep.key) }
+    }
+    case 'FAILED':
+      if (last?.retryable === false) return { summary: `Attempt #${n} failed with an error the handler marked as not retryable.`, keys: [] }
+      return n >= task.maxAttempts
+        ? { summary: `Failed after using all ${plural(task.maxAttempts, 'attempt')}.`, keys: [] }
+        : { summary: `Failed on attempt #${n} of ${task.maxAttempts}.`, keys: [] }
+    case 'TIMED_OUT':
+      return { summary: `Attempt #${n} ran past its deadline and was not retried.`, keys: [] }
+    case 'CANCEL_REQUESTED':
+      return { summary: 'Cancellation requested. The worker stops at its next heartbeat, or the task is cancelled when its lease expires.', keys: [] }
+    case 'CANCELLED':
+      return { summary: 'Stopped by cancellation or the workflow deadline before it finished.', keys: [] }
+    case 'SUCCEEDED':
+      return { summary: n > 1 ? `Succeeded on attempt #${n}, after ${plural(n - 1, 'earlier attempt')}.` : 'Succeeded on the first attempt.', keys: [] }
+  }
 }
 
 export const WORKFLOW_STATUS: Record<WorkflowStatus, StatusMeta> = {
   RUNNING: { label: 'Running', tone: 'blue', icon: LoaderCircle, live: true, description: 'Tasks are in progress' },
   COMPLETED: { label: 'Completed', tone: 'emerald', icon: CircleCheck, description: 'Every task succeeded' },
   FAILED: { label: 'Failed', tone: 'rose', icon: CircleX, description: 'A task failed; downstream work was skipped' },
-  TIMED_OUT: { label: 'Timed out', tone: 'fuchsia', icon: Timer, description: 'Workflow deadline passed' },
+  TIMED_OUT: { label: 'Timed out', tone: 'rose', icon: Timer, description: 'Workflow deadline passed' },
   CANCELLING: { label: 'Cancelling', tone: 'orange', icon: CircleDashed, live: true, description: 'Waiting for running tasks to stop' },
   CANCELLED: { label: 'Cancelled', tone: 'zinc', icon: OctagonX, description: 'Cancelled by an operator' },
 }

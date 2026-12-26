@@ -14,7 +14,7 @@ const WINDOWS: { value: InsightsWindow; label: string }[] = [
 const OUTCOMES = [
   { key: 'completed', label: 'Completed', color: '#10b981' },
   { key: 'failed', label: 'Failed', color: '#f43f5e' },
-  { key: 'timedOut', label: 'Timed out', color: '#d946ef' },
+  { key: 'timedOut', label: 'Timed out', color: '#be123c' },
   { key: 'cancelled', label: 'Cancelled', color: '#a1a1aa' },
 ] as const
 

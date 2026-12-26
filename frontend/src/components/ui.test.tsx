@@ -1,6 +1,8 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Timeline } from './Timeline'
+import { attemptOutcome } from '../lib'
 import { ErrorBoundary, Modal, Segmented } from './ui'
 
 afterEach(cleanup)
@@ -64,5 +66,31 @@ describe('ErrorBoundary', () => {
       </ErrorBoundary>,
     )
     expect(screen.getByText('healthy')).toBeTruthy()
+  })
+})
+
+describe('Timeline', () => {
+  it('selects the exact attempt and labels the wait between attempts', () => {
+    const onSelect = vi.fn()
+    const base = { workerId: 'w', retryable: true, errorMessage: 'boom' }
+    const attempts = [
+      { ...base, taskKey: 'charge', attemptNumber: 1, status: 'FAILED' as const, startedAt: '2026-01-01T00:00:00Z', finishedAt: '2026-01-01T00:00:01Z' },
+      { ...base, taskKey: 'charge', attemptNumber: 2, status: 'SUCCEEDED' as const, startedAt: '2026-01-01T00:00:03Z', finishedAt: '2026-01-01T00:00:04Z', errorMessage: null },
+    ]
+    render(
+      <Timeline
+        now={Date.parse('2026-01-01T00:00:10Z')}
+        taskKeys={['charge']}
+        selectedKey="charge"
+        selectedAttempt={2}
+        onSelect={onSelect}
+        outcome={(a) => attemptOutcome(a, attempts)}
+        attempts={attempts}
+      />,
+    )
+    expect(screen.getByRole('button', { name: /charge attempt 2/ }).getAttribute('aria-pressed')).toBe('true')
+    fireEvent.click(screen.getByRole('button', { name: /charge attempt 1: Failed, retried/ }))
+    expect(onSelect).toHaveBeenCalledWith('charge', 1)
+    expect(screen.getByTitle('Wait before next attempt · 2.0s')).toBeTruthy()
   })
 })
