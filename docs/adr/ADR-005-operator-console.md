@@ -14,6 +14,9 @@ The blueprint deferred a "Full web Admin UI". After Phase 3 the engine has enoug
 5. **Supporting read endpoints**, all bounded: `GET /api/v1/workflows` (500 rows), `GET /api/v1/workflows/handler-types`, `GET /api/v1/executions` (paged, ≤ 100), `GET /api/v1/executions/stats`.
 6. **Demo handlers** (`delay`, `chaos`) exist only under the `demo` Spring profile, so they can never be enabled in a normal deployment.
 
+7. **Insights and observability links (amendment, 2026-12-26).** `GET /api/v1/executions/insights?window=1h|24h|7d&workflowName=` aggregates finished executions into a fixed number of time buckets (12 × 5 min, 24 × 1 h, 28 × 6 h) with outcome counts and p50/p95 end-to-end duration, plus a total row and up to 50 per-workflow rows. The finish time is `updated_at`, which is exact for terminal executions because nothing updates them afterwards. Execution responses carry `traceId` (from the stored `trace_parent`, ADR-007), so the console links each execution to its Jaeger trace and to the Grafana dashboard for its time range. Link targets are build-time settings, not API data.
+8. **Client-side definition checks (amendment, 2026-12-26).** The publish dialog has a visual DAG builder kept in sync with the JSON. It runs the same checks as the server (key format, duplicates, unknown or repeated dependencies, unregistered handlers, limits and cycles) so problems show up while editing. The server stays authoritative and still validates every publish.
+
 ## Alternatives Considered
 - **Server-rendered pages inside the control plane (Thymeleaf):** couples UI releases to engine releases and adds view code to the reliability-critical service.
 - **Grafana dashboards only:** good for aggregate metrics (Phase 7) but cannot show a single execution's DAG or drive cancel and retry.
@@ -26,4 +29,4 @@ The blueprint deferred a "Full web Admin UI". After Phase 3 the engine has enoug
 - Since Phase 6 (ADR-006), the console signs in with the user's HTTP Basic credentials, kept in `sessionStorage` for the tab, and sends them with every API call. It hides actions the user's roles do not allow; the control plane still enforces every rule. Run the console only over HTTPS outside a local machine.
 
 ## Migration Plan
-- Ships after Phase 3. Phase 6 adds a login and forwards the user's credentials. Phase 7 links metrics and traces from the execution view.
+- Ships after Phase 3. Phase 6 adds a login and forwards the user's credentials. Phase 7 links metrics and traces from the execution view. The insights endpoint scans terminal executions by `updated_at`; add an index on it if the table outgrows a sequential scan.

@@ -1,5 +1,5 @@
-import { Check, Copy, LoaderCircle, X, type LucideIcon } from 'lucide-react'
-import { useEffect, useState, type ButtonHTMLAttributes, type ReactNode } from 'react'
+import { Check, Copy, LoaderCircle, RotateCcw, TriangleAlert, X, type LucideIcon } from 'lucide-react'
+import { Component, useEffect, useEffectEvent, useId, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react'
 import type { TaskStatus, WorkflowStatus } from '../api'
 import { cn, formatAbsolute, formatRelative, TASK_STATUS, TONES, WORKFLOW_STATUS, type StatusMeta } from '../lib'
 
@@ -10,18 +10,23 @@ type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
   loading?: boolean
 }
 
+const buttonBase =
+  'inline-flex items-center justify-center gap-2 rounded-lg font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 disabled:pointer-events-none disabled:opacity-50'
+const secondary =
+  'border border-zinc-200 bg-white text-zinc-800 shadow-xs hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800'
+/** Secondary-button styling for links that leave the console. */
+export const linkButtonClass = `${buttonBase} ${secondary} h-9 px-4 text-sm`
+
 export function Button({ variant = 'secondary', size = 'md', icon: Icon, loading, className, children, disabled, ...props }: ButtonProps) {
   return (
     <button
       {...props}
       disabled={disabled || loading}
       className={cn(
-        'inline-flex items-center justify-center gap-2 rounded-lg font-medium whitespace-nowrap transition-colors',
-        'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 disabled:pointer-events-none disabled:opacity-50',
+        buttonBase,
         size === 'sm' ? 'h-8 px-3 text-xs' : 'h-9 px-4 text-sm',
         variant === 'primary' && 'bg-indigo-600 text-white shadow-sm shadow-indigo-600/20 hover:bg-indigo-500',
-        variant === 'secondary' &&
-          'border border-zinc-200 bg-white text-zinc-800 shadow-xs hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800',
+        variant === 'secondary' && secondary,
         variant === 'ghost' && 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800/70 dark:hover:text-zinc-100',
         variant === 'danger' && 'bg-rose-600 text-white shadow-sm shadow-rose-600/20 hover:bg-rose-500',
         className,
@@ -220,30 +225,58 @@ export function Modal({
   description?: ReactNode
   children: ReactNode
   footer?: ReactNode
-  wide?: boolean
+  wide?: boolean | 'xl'
 }) {
+  const dialog = useRef<HTMLDivElement>(null)
+  const titleId = useId()
+  const close = useEffectEvent(onClose)
+
+  // Moves focus into the dialog, keeps Tab inside it, and gives focus back to the opener when it closes.
   useEffect(() => {
     if (!open) return
-    const onKey = (event: KeyboardEvent) => event.key === 'Escape' && onClose()
+    const opener = document.activeElement as HTMLElement | null
+    const focusable = () =>
+      [...(dialog.current?.querySelectorAll<HTMLElement>('a[href],button:not([disabled]),input,select,textarea,[tabindex]:not([tabindex="-1"])') ?? [])]
+    ;(dialog.current?.querySelector<HTMLElement>('[autofocus]') ?? focusable()[1] ?? focusable()[0])?.focus()
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') close()
+      if (event.key !== 'Tab') return
+      const items = focusable()
+      if (items.length === 0) return
+      const first = items[0]
+      const last = items[items.length - 1]
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [open, onClose])
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      opener?.focus()
+    }
+  }, [open])
 
   if (!open) return null
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto p-4 pt-[10vh]">
-      <div className="fixed inset-0 bg-zinc-950/60 backdrop-blur-sm" onClick={onClose} />
+      <div className="animate-fade-in fixed inset-0 bg-zinc-950/60 backdrop-blur-sm" onClick={onClose} />
       <div
+        ref={dialog}
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
         className={cn(
-          'relative w-full rounded-2xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900',
-          wide ? 'max-w-3xl' : 'max-w-lg',
+          'animate-pop-in relative w-full rounded-2xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900',
+          wide === 'xl' ? 'max-w-6xl' : wide ? 'max-w-3xl' : 'max-w-lg',
         )}
       >
         <div className="flex items-start justify-between gap-4 border-b border-zinc-200 px-6 py-4 dark:border-zinc-800">
           <div>
-            <h2 className="text-base font-semibold">{title}</h2>
+            <h2 id={titleId} className="text-base font-semibold">{title}</h2>
             {description && <p className="mt-1 text-sm text-zinc-500">{description}</p>}
           </div>
           <button onClick={onClose} className="rounded-md p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800" aria-label="Close">
@@ -299,7 +332,74 @@ export function Pagination({
   )
 }
 
+export function Segmented<T extends string>({
+  value,
+  options,
+  onChange,
+  label,
+}: {
+  value: T
+  options: { value: T; label: ReactNode; disabled?: boolean }[]
+  onChange: (value: T) => void
+  label: string
+}) {
+  return (
+    <div role="radiogroup" aria-label={label} className="inline-flex rounded-lg bg-zinc-100 p-0.5 dark:bg-zinc-800/80">
+      {options.map((option) => (
+        <button
+          key={option.value}
+          type="button"
+          role="radio"
+          aria-checked={value === option.value}
+          disabled={option.disabled}
+          onClick={() => onChange(option.value)}
+          className={cn(
+            'rounded-md px-3 py-1 text-xs font-medium transition disabled:opacity-40',
+            value === option.value
+              ? 'bg-white text-zinc-900 shadow-xs dark:bg-zinc-700 dark:text-white'
+              : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100',
+          )}
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+/** Keeps one broken page from blanking the console; resets when the user navigates elsewhere. */
+export class ErrorBoundary extends Component<{ resetKey: string; children: ReactNode }, { error?: Error; key: string }> {
+  state: { error?: Error; key: string } = { key: this.props.resetKey }
+
+  static getDerivedStateFromError(error: Error) {
+    return { error }
+  }
+
+  static getDerivedStateFromProps(props: { resetKey: string }, state: { key: string }) {
+    return props.resetKey === state.key ? null : { error: undefined, key: props.resetKey }
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children
+    return (
+      <Card>
+        <EmptyState
+          icon={TriangleAlert}
+          title="This page hit an unexpected error"
+          description={<span className="font-mono text-xs">{this.state.error.message}</span>}
+          action={
+            <Button icon={RotateCcw} onClick={() => this.setState({ error: undefined })}>
+              Try again
+            </Button>
+          }
+        />
+      </Card>
+    )
+  }
+}
+
 export const tableClass = 'w-full text-left text-sm'
 export const thClass = 'px-5 py-2.5 text-[11px] font-medium tracking-wider text-zinc-500 uppercase'
 export const tdClass = 'px-5 py-3 align-middle'
-export const rowClass = 'border-t border-zinc-100 transition-colors hover:bg-zinc-50 dark:border-zinc-800/60 dark:hover:bg-zinc-800/30'
+export const rowClass =
+  'border-t border-zinc-100 transition-colors hover:bg-zinc-50 data-[active=true]:bg-indigo-500/[0.07] data-[active=true]:shadow-[inset_2px_0_0_#6366f1] dark:border-zinc-800/60 dark:hover:bg-zinc-800/30'

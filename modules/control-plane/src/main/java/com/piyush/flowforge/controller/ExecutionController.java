@@ -1,9 +1,11 @@
 package com.piyush.flowforge.controller;
 
 import com.piyush.flowforge.service.ExecutionService;
+import com.piyush.flowforge.service.ExecutionService.InsightsWindow;
 import com.piyush.flowforge.service.ExecutionService.Submission;
 import com.piyush.flowforge.domain.WorkflowExecution;
 import com.piyush.flowforge.domain.WorkflowExecution.FailedTask;
+import com.piyush.flowforge.domain.WorkflowExecution.Insights;
 import com.piyush.flowforge.domain.WorkflowExecution.Summary;
 import com.piyush.flowforge.domain.WorkflowExecution.TaskAttempt;
 import com.piyush.flowforge.domain.WorkflowStatus;
@@ -72,6 +74,18 @@ public class ExecutionController {
 	@GetMapping("/executions/stats")
 	public Map<WorkflowStatus, Long> stats() {
 		return service.countByStatus();
+	}
+
+	@GetMapping("/executions/insights")
+	public Insights insights(@RequestParam(defaultValue = "24h") String window,
+			@RequestParam(required = false) String workflowName) {
+		InsightsWindow parsed = switch (window) {
+			case "1h" -> InsightsWindow.HOUR;
+			case "24h" -> InsightsWindow.DAY;
+			case "7d" -> InsightsWindow.WEEK;
+			default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "window must be 1h, 24h or 7d");
+		};
+		return service.insights(parsed, workflowName);
 	}
 
 	/** The ETag is the execution's version; send it back as {@code If-Match} on cancel. */

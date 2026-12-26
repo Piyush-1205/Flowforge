@@ -58,6 +58,8 @@ export type WorkflowExecution = {
   createdAt: string
   updatedAt: string
   tasks: TaskExecution[]
+  /** W3C trace id of the submit request; every span and log line of the execution carries it. */
+  traceId: string | null
 }
 
 export type TaskAttempt = {
@@ -98,7 +100,22 @@ export type FailedTask = {
 
 export type Page = { limit: number; offset: number }
 
-export type Role = 'WORKFLOW_AUTHOR' | 'OPERATOR' | 'ADMIN' | 'WORKER'
+export type InsightsWindow = '1h' | '24h' | '7d'
+
+/** `group` is the bucket start (ISO-8601) in `buckets` and the workflow name in `workflows`. */
+export type Outcomes = {
+  group: string
+  completed: number
+  failed: number
+  timedOut: number
+  cancelled: number
+  p50Millis: number | null
+  p95Millis: number | null
+}
+
+export type Insights = { from: string; to: string; bucketSeconds: number; total: Outcomes; buckets: Outcomes[]; workflows: Outcomes[] }
+
+export type Role = 'WORKFLOW_AUTHOR' | 'OPERATOR' | 'ADMIN' | 'WORKER' | 'MONITORING'
 
 export type Me = { username: string; roles: Role[] }
 
@@ -138,6 +155,7 @@ export const isSettled = (execution: WorkflowExecution) =>
 const CREDENTIALS_KEY = 'flowforge.credentials'
 let credentials = sessionStorage.getItem(CREDENTIALS_KEY)
 const credentialListeners = new Set<() => void>()
+let expired = false
 
 function setCredentials(value: string | null) {
   credentials = value
@@ -145,6 +163,9 @@ function setCredentials(value: string | null) {
   else sessionStorage.removeItem(CREDENTIALS_KEY)
   credentialListeners.forEach((listener) => listener())
 }
+
+/** True after the control plane rejected the stored credentials (e.g. the account changed), until the next sign-in. */
+export const sessionExpired = () => expired
 
 const basic = (username: string, password: string) => {
   const bytes = new TextEncoder().encode(`${username}:${password}`)
@@ -164,6 +185,7 @@ export const useSignedIn = () =>
 export async function signIn(username: string, password: string): Promise<void> {
   const authorization = basic(username, password)
   await send('/me', { headers: { Authorization: authorization } })
+  expired = false
   setCredentials(authorization)
 }
 
@@ -177,7 +199,10 @@ async function send(path: string, init: RequestInit = {}): Promise<Response> {
   if (!headers.has('Authorization') && credentials) headers.set('Authorization', credentials)
   if (init.body) headers.set('Content-Type', 'application/json')
   const response = await fetch(`/api/v1${path}`, { ...init, headers })
-  if (response.status === 401 && headers.get('Authorization') === credentials) signOut()
+  if (response.status === 401 && credentials && headers.get('Authorization') === credentials) {
+    expired = true
+    signOut()
+  }
   if (!response.ok) {
     let problem: { detail?: string; title?: string; errors?: string[] } = {}
     try {
@@ -236,6 +261,14 @@ export const useStats = () =>
     queryKey: ['stats'],
     queryFn: () => request<Record<WorkflowStatus, number>>('/executions/stats'),
     refetchInterval: LIVE_MS,
+  })
+
+export const useInsights = (window: InsightsWindow, workflowName?: string) =>
+  useQuery({
+    queryKey: ['insights', window, workflowName],
+    queryFn: () => request<Insights>(`/executions/insights${query({ window, workflowName })}`),
+    refetchInterval: 10_000,
+    placeholderData: keepPreviousData,
   })
 
 export const useExecutions = (filter: { workflowName?: string; status?: WorkflowStatus } & Page) =>

@@ -3,6 +3,7 @@ package com.piyush.flowforge.service;
 import com.piyush.flowforge.domain.WorkflowDefinition;
 import com.piyush.flowforge.domain.WorkflowExecution;
 import com.piyush.flowforge.domain.WorkflowExecution.FailedTask;
+import com.piyush.flowforge.domain.WorkflowExecution.Insights;
 import com.piyush.flowforge.domain.WorkflowExecution.Summary;
 import com.piyush.flowforge.domain.WorkflowExecution.TaskAttempt;
 import com.piyush.flowforge.domain.WorkflowStatus;
@@ -23,6 +24,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -165,6 +167,30 @@ public class ExecutionService {
 	@Transactional(readOnly = true)
 	public Map<WorkflowStatus, Long> countByStatus() {
 		return executions.countByStatus();
+	}
+
+	/** Bucket width and count for each insights window. */
+	public enum InsightsWindow {
+
+		HOUR(Duration.ofMinutes(5), 12), DAY(Duration.ofHours(1), 24), WEEK(Duration.ofHours(6), 28);
+
+		final Duration bucket;
+
+		final int buckets;
+
+		InsightsWindow(Duration bucket, int buckets) {
+			this.bucket = bucket;
+			this.buckets = buckets;
+		}
+	}
+
+	/** The last bucket contains now, so the newest finishes are always included. */
+	@Transactional(readOnly = true)
+	public Insights insights(InsightsWindow window, String workflowName) {
+		long bucketMillis = window.bucket.toMillis();
+		Instant end = Instant.ofEpochMilli((clock.millis() / bucketMillis + 1) * bucketMillis);
+		return executions.insights(end.minus(window.bucket.multipliedBy(window.buckets)), window.bucket,
+				window.buckets, workflowName);
 	}
 
 	@Transactional(readOnly = true)

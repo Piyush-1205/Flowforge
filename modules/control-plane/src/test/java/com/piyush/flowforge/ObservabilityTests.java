@@ -102,6 +102,9 @@ class ObservabilityTests {
 			.single();
 		assertThat(traceParent).matches("00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}");
 		String traceId = traceParent.split("-")[1];
+		assertThat(jsonMapper.readTree(call("GET", "/api/v1/executions/" + id, "operator", null).body())
+			.get("traceId")
+			.asString()).isEqualTo(traceId);
 
 		List<ConsumerRecord<String, String>> events = events(id);
 		assertThat(events).extracting(record -> jsonMapper.readTree(record.value()).get("eventType").asString())
@@ -163,6 +166,34 @@ class ObservabilityTests {
 	}
 
 	@Test
+	void insightsBucketFinishedExecutionsByOutcomeAndWorkflow() throws Exception {
+		String workflow = "insight-" + System.nanoTime();
+		runToCompletion(workflow, "{}");
+		runToCompletion(workflow, "{}");
+
+		JsonNode insights = jsonMapper.readTree(
+				call("GET", "/api/v1/executions/insights?window=1h&workflowName=" + workflow, "operator", null).body());
+		assertThat(insights.get("bucketSeconds").asLong()).isEqualTo(300);
+		JsonNode buckets = insights.get("buckets");
+		assertThat(buckets.size()).isEqualTo(12);
+		JsonNode newest = buckets.get(11);
+		assertThat(newest.get("completed").asLong() + buckets.get(10).get("completed").asLong()).isEqualTo(2);
+		assertThat(buckets.get(0).get("completed").asLong()).isZero();
+		assertThat(buckets.get(0).get("p95Millis").isNull()).isTrue();
+
+		assertThat(insights.at("/total/completed").asLong()).isEqualTo(2);
+		JsonNode summary = insights.get("workflows").get(0);
+		assertThat(summary.get("group").asString()).isEqualTo(workflow);
+		assertThat(summary.get("completed").asLong()).isEqualTo(2);
+		assertThat(summary.get("failed").asLong()).isZero();
+		assertThat(summary.get("p50Millis").asLong()).isPositive();
+		assertThat(summary.get("p95Millis").asLong()).isGreaterThanOrEqualTo(summary.get("p50Millis").asLong());
+
+		assertThat(call("GET", "/api/v1/executions/insights?window=2y", "operator", null).statusCode()).isEqualTo(400);
+		assertThat(call("GET", "/api/v1/executions/insights", null, null).statusCode()).isEqualTo(401);
+	}
+
+	@Test
 	void openApiDocumentsThePublicApi() throws Exception {
 		assertThat(call("GET", "/v3/api-docs", null, null).statusCode()).isEqualTo(401);
 
@@ -180,7 +211,7 @@ class ObservabilityTests {
 	private UUID runToCompletion(String workflow, String input) throws Exception {
 		assertThat(call("POST", "/api/v1/workflows", "author", "{\"name\":\"" + workflow + "\",\"version\":1,"
 				+ "\"tasks\":[{\"key\":\"a\",\"handlerType\":\"flaky\",\"dependsOn\":[]},"
-				+ "{\"key\":\"b\",\"handlerType\":\"echo\",\"dependsOn\":[\"a\"]}]}").statusCode()).isEqualTo(201);
+				+ "{\"key\":\"b\",\"handlerType\":\"echo\",\"dependsOn\":[\"a\"]}]}").statusCode()).isIn(201, 409);
 		HttpResponse<String> submitted = http.send(request("POST", "/api/v1/executions", "operator",
 				"{\"workflowName\":\"" + workflow + "\",\"version\":1,\"input\":" + input + "}")
 			.header("Idempotency-Key", UUID.randomUUID().toString())

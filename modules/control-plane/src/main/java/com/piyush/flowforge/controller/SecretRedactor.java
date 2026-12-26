@@ -48,7 +48,8 @@ class SecretRedactor {
 					.map(task -> new WorkflowExecution.TaskExecution(task.id(), task.key(), task.handlerType(),
 							task.dependsOn(), task.status(), task.attemptCount(), task.maxAttempts(),
 							task.nextAttemptAt(), map(task.output())))
-					.toList());
+					.toList(),
+				execution.traceId());
 	}
 
 	TaskAttempt attempt(TaskAttempt attempt) {

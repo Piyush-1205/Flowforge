@@ -229,7 +229,8 @@ States: `RUNNING -> COMPLETED | FAILED | TIMED_OUT | CANCELLING -> CANCELLED`, e
 | `/api/v1/workflows` | `POST` | Register new workflow definition version | Validates DAG & handler allowlist; immutable version |
 | `/api/v1/workflows/{name}/versions/{version}` | `GET` | Fetch definition | Immutable cacheable response |
 | `/api/v1/executions` | `POST` | Submit workflow execution | Requires `Idempotency-Key` header (`200` replay / `409` payload conflict) |
-| `/api/v1/executions/{id}` | `GET` | Get execution status & task states | Includes task statuses, outputs, and workflow status |
+| `/api/v1/executions/{id}` | `GET` | Get execution status & task states | Includes task statuses, outputs, and workflow status; `traceId` links to the submit request's trace |
+| `/api/v1/executions/insights` | `GET` | Finished-execution outcomes and p50/p95 duration over `window=1h\|24h\|7d`, optional `workflowName` | Read-only; fixed 12/24/28 time buckets; per-workflow rows capped at 50 |
 | `/api/v1/executions/{id}/attempts` | `GET` | Get full task attempt diagnostic history | Paginated; redacted sensitive fields |
 | `/api/v1/executions/{id}/cancel` | `POST` | Request workflow cancellation | Optional `If-Match` with the execution `version` (the `GET` ETag), `412` on mismatch; idempotent |
 | `/api/v1/executions/{id}/retry` | `POST` | Operator resume of a `FAILED` workflow | Re-runs failed/timed-out tasks with one extra attempt and their skipped dependents; `409` unless `FAILED` |

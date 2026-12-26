@@ -1,14 +1,14 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { LogIn } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
-import { ApiError, signIn } from '../api'
+import { ApiError, sessionExpired, signIn } from '../api'
 import { Button, Card, Field, inputClass } from '../components/ui'
 
 export function SignIn() {
   const client = useQueryClient()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
-  const [error, setError] = useState<string>()
+  const [error, setError] = useState(() => (sessionExpired() ? 'Your session ended: the control plane no longer accepts these credentials.' : undefined))
   const [pending, setPending] = useState(false)
 
   const submit = async (event: FormEvent) => {

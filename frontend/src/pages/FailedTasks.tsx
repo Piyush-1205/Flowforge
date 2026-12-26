@@ -1,18 +1,23 @@
 import { ArrowUpRight, Inbox, RotateCcw } from 'lucide-react'
-import { Link, useSearchParams } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { ApiError, useFailedTasks, usePermissions, useRetryExecution, useWorkflows } from '../api'
-import { cn, useNow } from '../lib'
+import { cn, useNow, useRowNavigation } from '../lib'
 import { Button, Card, EmptyState, IdChip, inputClass, PageHeader, Pagination, RelativeTime, rowClass, Skeleton, tableClass, TaskStatusBadge, tdClass, thClass } from '../components/ui'
 
 const PAGE_SIZE = 25
 
 export function FailedTasks() {
   const now = useNow()
+  const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
   const workflowName = params.get('workflow') ?? undefined
   const offset = Math.max(0, Number(params.get('offset')) || 0)
   const failed = useFailedTasks({ workflowName, limit: PAGE_SIZE, offset })
+  const active = useRowNavigation(failed.data?.length ?? 0, (index) => {
+    const task = failed.data![index]
+    navigate(`/executions/${task.executionId}?task=${encodeURIComponent(task.taskKey)}`)
+  })
   const workflows = useWorkflows()
   const retry = useRetryExecution()
   const { canOperate } = usePermissions()
@@ -80,8 +85,8 @@ export function FailedTasks() {
                           </td>
                         </tr>
                       ))
-                    : failed.data.map((task) => (
-                        <tr key={task.taskExecutionId} className={rowClass}>
+                    : failed.data.map((task, index) => (
+                        <tr key={task.taskExecutionId} data-active={index === active} className={rowClass}>
                           <td className={tdClass}>
                             <p className="font-medium">{task.workflowName}</p>
                             <p className="font-mono text-xs text-zinc-500">

@@ -10,6 +10,7 @@ import { SignIn } from './pages/SignIn'
 const Overview = lazy(() => import('./pages/Overview').then((m) => ({ default: m.Overview })))
 const Executions = lazy(() => import('./pages/Executions').then((m) => ({ default: m.Executions })))
 const ExecutionDetail = lazy(() => import('./pages/ExecutionDetail').then((m) => ({ default: m.ExecutionDetail })))
+const Insights = lazy(() => import('./pages/Insights').then((m) => ({ default: m.Insights })))
 const Workflows = lazy(() => import('./pages/Workflows').then((m) => ({ default: m.Workflows })))
 const FailedTasks = lazy(() => import('./pages/FailedTasks').then((m) => ({ default: m.FailedTasks })))
 const AuditLog = lazy(() => import('./pages/AuditLog').then((m) => ({ default: m.AuditLog })))
@@ -25,6 +26,7 @@ export function App() {
           <Route index element={page(<Overview />)} />
           <Route path="executions" element={page(<Executions />)} />
           <Route path="executions/:id" element={page(<ExecutionDetail />)} />
+          <Route path="insights" element={page(<Insights />)} />
           <Route path="workflows" element={page(<Workflows />)} />
           <Route path="failed" element={page(<FailedTasks />)} />
           <Route path="audit" element={page(<AuditLog />)} />

@@ -4,6 +4,7 @@ import com.piyush.flowforge.domain.TaskStatus;
 import com.piyush.flowforge.domain.WorkflowDefinition.TaskDefinition;
 import com.piyush.flowforge.domain.WorkflowExecution;
 import com.piyush.flowforge.domain.WorkflowExecution.FailedTask;
+import com.piyush.flowforge.domain.WorkflowExecution.Insights;
 import com.piyush.flowforge.domain.WorkflowExecution.Summary;
 import com.piyush.flowforge.domain.WorkflowExecution.TaskAttempt;
 import com.piyush.flowforge.domain.WorkflowExecution.TaskExecution;
@@ -150,14 +151,14 @@ public class ExecutionRepository {
 
 		return jdbc.sql("""
 				SELECT id, workflow_name, workflow_version, status, version, input_json::text, timeout_at,
-				       created_at, updated_at
+				       created_at, updated_at, split_part(trace_parent, '-', 2) AS trace_id
 				FROM workflow_executions WHERE id = :executionId
 				""")
 			.param("executionId", executionId)
 			.query((rs, rowNum) -> new WorkflowExecution(rs.getObject("id", UUID.class), rs.getString("workflow_name"),
 					rs.getInt("workflow_version"), WorkflowStatus.valueOf(rs.getString("status")),
 					rs.getLong("version"), readObject(rs.getString("input_json")), instant(rs, "timeout_at"),
-					instant(rs, "created_at"), instant(rs, "updated_at"), tasks))
+					instant(rs, "created_at"), instant(rs, "updated_at"), tasks, rs.getString("trace_id")))
 			.optional();
 	}
 
@@ -222,6 +223,63 @@ public class ExecutionRepository {
 				counts.put(WorkflowStatus.valueOf(rs.getString("status")), rs.getLong("executions"));
 			});
 		return counts;
+	}
+
+	// ponytail: scans executions updated in the window; add an index on (updated_at) once history grows large.
+	public Insights insights(Instant from, Duration bucket, int buckets, String workflowName) {
+		Instant to = from.plus(bucket.multipliedBy(buckets));
+		String finished = """
+				WITH finished AS (
+				    SELECT workflow_name, status, updated_at,
+				           EXTRACT(EPOCH FROM updated_at - created_at) * 1000 AS millis
+				    FROM workflow_executions
+				    WHERE status IN ('COMPLETED', 'FAILED', 'TIMED_OUT', 'CANCELLED')
+				      AND updated_at >= :from AND updated_at < :to
+				      AND (CAST(:workflowName AS varchar) IS NULL OR workflow_name = :workflowName))
+				""";
+		String outcomes = """
+				count(f.status) FILTER (WHERE f.status = 'COMPLETED') AS completed,
+				count(f.status) FILTER (WHERE f.status = 'FAILED') AS failed,
+				count(f.status) FILTER (WHERE f.status = 'TIMED_OUT') AS timed_out,
+				count(f.status) FILTER (WHERE f.status = 'CANCELLED') AS cancelled,
+				CAST(round(percentile_cont(0.5) WITHIN GROUP (ORDER BY f.millis)) AS bigint) AS p50,
+				CAST(round(percentile_cont(0.95) WITHIN GROUP (ORDER BY f.millis)) AS bigint) AS p95
+				""";
+		List<Insights.Outcomes> series = jdbc.sql(finished + """
+				SELECT to_char(b.start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS grp,
+				""" + outcomes + """
+				FROM generate_series(CAST(:from AS timestamptz), CAST(:to AS timestamptz) - make_interval(secs => :bucketSeconds),
+				                     make_interval(secs => :bucketSeconds)) AS b(start)
+				LEFT JOIN finished f ON f.updated_at >= b.start AND f.updated_at < b.start + make_interval(secs => :bucketSeconds)
+				GROUP BY b.start ORDER BY b.start
+				""")
+			.param("from", timestamp(from))
+			.param("to", timestamp(to))
+			.param("bucketSeconds", bucket.toSeconds())
+			.param("workflowName", workflowName, Types.VARCHAR)
+			.query(ExecutionRepository::outcomes)
+			.list();
+		List<Insights.Outcomes> workflows = jdbc.sql(finished + "SELECT f.workflow_name AS grp, " + outcomes + """
+				FROM finished f GROUP BY f.workflow_name ORDER BY count(*) DESC, f.workflow_name LIMIT 50
+				""")
+			.param("from", timestamp(from))
+			.param("to", timestamp(to))
+			.param("workflowName", workflowName, Types.VARCHAR)
+			.query(ExecutionRepository::outcomes)
+			.list();
+		Insights.Outcomes total = jdbc.sql(finished + "SELECT 'total' AS grp, " + outcomes + "FROM finished f")
+			.param("from", timestamp(from))
+			.param("to", timestamp(to))
+			.param("workflowName", workflowName, Types.VARCHAR)
+			.query(ExecutionRepository::outcomes)
+			.single();
+		return new Insights(from, to, bucket.toSeconds(), total, series, workflows);
+	}
+
+	private static Insights.Outcomes outcomes(ResultSet rs, int rowNum) throws SQLException {
+		return new Insights.Outcomes(rs.getString("grp"), rs.getLong("completed"), rs.getLong("failed"),
+				rs.getLong("timed_out"), rs.getLong("cancelled"), rs.getObject("p50", Long.class),
+				rs.getObject("p95", Long.class));
 	}
 
 	public List<FailedTask> findFailedTasks(String workflowName, int limit, int offset) {

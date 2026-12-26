@@ -14,4 +14,8 @@ Sign in with a demo account: `admin`, `operator` or `author`, each with the pass
 
 Vite proxies `/api` to `http://localhost:8080`; set `FLOWFORGE_API_URL` to point elsewhere.
 
-`npm run build` type-checks and bundles, and `npm run lint` runs oxlint.
+`npm run build` type-checks and bundles, `npm run lint` runs oxlint, and `npm test` runs the Vitest suite.
+
+The execution view and sidebar link to the observability stack (`docker compose --profile observability up -d`). Override the defaults at build time with `VITE_JAEGER_URL` (`http://localhost:16686`), `VITE_GRAFANA_URL` (`http://localhost:3000`) and `VITE_SWAGGER_URL` (`http://localhost:8080/swagger-ui.html`).
+
+Keyboard: `⌘K` command palette, `/` search, `?` shortcut help, `g` then a letter to change page (`o` overview, `e` executions, `i` insights, `w` workflows, `f` failed tasks, `a` audit log), and `j`/`k`/`Enter` to move through and open table rows.

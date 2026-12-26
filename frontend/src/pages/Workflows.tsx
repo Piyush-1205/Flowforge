@@ -12,9 +12,10 @@ import {
   type Json,
   type WorkflowDefinition,
 } from '../api'
+import { DagBuilder } from '../components/DagBuilder'
 import { DagGraph } from '../components/DagGraph'
-import { Button, Card, EmptyState, Field, inputClass, JsonView, Modal, PageHeader, rowClass, Skeleton, tableClass, tdClass, textareaClass, thClass } from '../components/ui'
-import { cn, formatDuration } from '../lib'
+import { Button, Card, EmptyState, Field, inputClass, JsonView, Modal, PageHeader, rowClass, Segmented, Skeleton, tableClass, tdClass, textareaClass, thClass } from '../components/ui'
+import { cn, formatDuration, parseDefinition, validateDefinition } from '../lib'
 
 const TEMPLATES: { label: string; description: string; definition: Omit<WorkflowDefinition, 'version'>; input: Json }[] = [
   {
@@ -243,20 +244,6 @@ function DefinitionDetail({ definition, onRun, onNewVersion }: { definition: Wor
   )
 }
 
-type Parsed = { definition?: WorkflowDefinition; error?: string }
-
-function parseDefinition(text: string): Parsed {
-  try {
-    const value = JSON.parse(text) as Partial<WorkflowDefinition>
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) return { error: 'Definition must be a JSON object' }
-    if (!Array.isArray(value.tasks)) return { error: '"tasks" must be an array' }
-    const tasks = value.tasks.map((task) => ({ ...task, dependsOn: Array.isArray(task?.dependsOn) ? task.dependsOn : [] }))
-    return { definition: { ...value, tasks } as WorkflowDefinition }
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : 'Invalid JSON' }
-  }
-}
-
 function PublishDialog({
   seed,
   nextVersion,
@@ -269,17 +256,24 @@ function PublishDialog({
   onPublished: (definition: WorkflowDefinition) => void
 }) {
   const initial = seed ?? { ...TEMPLATES[0].definition, version: nextVersion(TEMPLATES[0].definition.name) }
+  // The JSON text is the single source of truth; the visual builder edits it through the parsed definition.
   const [text, setText] = useState(() => JSON.stringify(initial, null, 2))
+  const [mode, setMode] = useState<'visual' | 'json'>('visual')
   const [serverErrors, setServerErrors] = useState<string[]>([])
   const publish = usePublishWorkflow()
   const handlerTypes = useHandlerTypes()
   const parsed = useMemo(() => parseDefinition(text), [text])
+  const issues = useMemo(() => parsed.definition && validateDefinition(parsed.definition, handlerTypes.data), [parsed.definition, handlerTypes.data])
   const unknownHandlers = [...new Set(parsed.definition?.tasks.map((task) => task.handlerType))].filter(
     (type) => handlerTypes.data && !handlerTypes.data.includes(type),
   )
+  const edit = (definition: WorkflowDefinition) => {
+    setServerErrors([])
+    setText(JSON.stringify(definition, null, 2))
+  }
 
   const submit = () => {
-    if (!parsed.definition) return
+    if (!parsed.definition || issues?.errors.length) return
     setServerErrors([])
     publish.mutate(parsed.definition, {
       onSuccess: (definition) => {
@@ -293,14 +287,17 @@ function PublishDialog({
   return (
     <Modal
       open
-      wide
+      wide="xl"
       onClose={onClose}
       title="Publish workflow definition"
-      description="Validated server-side: unique keys, known dependencies, registered handlers and no cycles."
+      description="Checked as you edit and again by the control plane: unique keys, known dependencies, registered handlers and no cycles."
       footer={
         <>
+          <span className="mr-auto self-center text-xs text-zinc-500" role="status">
+            {!parsed.definition ? 'Fix the JSON to continue' : issues?.errors.length ? `${issues.errors.length} issue${issues.errors.length === 1 ? '' : 's'} to fix` : 'Ready to publish'}
+          </span>
           <Button onClick={onClose}>Cancel</Button>
-          <Button variant="primary" icon={Upload} loading={publish.isPending} disabled={!parsed.definition} onClick={submit}>
+          <Button variant="primary" icon={Upload} loading={publish.isPending} disabled={!parsed.definition || !!issues?.errors.length} onClick={submit}>
             Publish
           </Button>
         </>
@@ -311,10 +308,7 @@ function PublishDialog({
           {TEMPLATES.map((template) => (
             <button
               key={template.label}
-              onClick={() => {
-                setServerErrors([])
-                setText(JSON.stringify({ ...template.definition, version: nextVersion(template.definition.name) }, null, 2))
-              }}
+              onClick={() => edit({ ...template.definition, version: nextVersion(template.definition.name) })}
               className="rounded-lg border border-zinc-200 p-3 text-left transition hover:border-indigo-400 hover:bg-indigo-500/5 dark:border-zinc-800"
             >
               <p className="flex items-center gap-1.5 text-xs font-semibold">
@@ -325,16 +319,60 @@ function PublishDialog({
           ))}
         </div>
       )}
-      <div className="grid gap-4 md:grid-cols-2">
-        <textarea value={text} onChange={(event) => setText(event.target.value)} spellCheck={false} className={cn(textareaClass, 'h-80 resize-none')} />
-        <div className="h-80 overflow-hidden rounded-lg border border-zinc-200 dark:border-zinc-800">
-          {parsed.definition ? (
-            <DagGraph tasks={parsed.definition.tasks.filter((task) => typeof task?.key === 'string')} />
-          ) : (
-            <p className="p-4 font-mono text-xs text-rose-500">{parsed.error}</p>
-          )}
-        </div>
+      <div className="mb-4 flex flex-wrap items-end gap-3">
+        <Segmented
+          label="Editor"
+          value={mode}
+          onChange={setMode}
+          options={[
+            { value: 'visual', label: 'Visual', disabled: !parsed.definition },
+            { value: 'json', label: 'JSON' },
+          ]}
+        />
+        {parsed.definition && (
+          <div className="ml-auto grid grid-cols-[minmax(0,14rem)_5rem_8rem] gap-2">
+            <Field label="Name">
+              <input value={parsed.definition.name} onChange={(event) => edit({ ...parsed.definition!, name: event.target.value })} className={cn(inputClass, 'h-8 font-mono text-xs')} spellCheck={false} />
+            </Field>
+            <Field label="Version">
+              <input type="number" min={1} value={parsed.definition.version} onChange={(event) => edit({ ...parsed.definition!, version: Number(event.target.value) })} className={cn(inputClass, 'h-8 text-xs tabular-nums')} />
+            </Field>
+            <Field label="Timeout (s)">
+              <input
+                type="number"
+                min={1}
+                placeholder="none"
+                value={parsed.definition.timeoutSeconds ?? ''}
+                onChange={(event) => edit({ ...parsed.definition!, timeoutSeconds: event.target.value === '' ? null : Number(event.target.value) })}
+                className={cn(inputClass, 'h-8 text-xs tabular-nums')}
+              />
+            </Field>
+          </div>
+        )}
       </div>
+      {mode === 'visual' && parsed.definition && issues ? (
+        <DagBuilder definition={parsed.definition} onChange={edit} handlerTypes={handlerTypes.data ?? []} issues={issues} />
+      ) : (
+        <div className="grid gap-4 md:grid-cols-2">
+          <textarea
+            aria-label="Definition JSON"
+            value={text}
+            onChange={(event) => setText(event.target.value)}
+            spellCheck={false}
+            className={cn(textareaClass, 'h-[460px] resize-none', !parsed.definition && 'border-rose-500/60')}
+          />
+          <div className="h-[460px] overflow-hidden rounded-lg border border-zinc-200 dark:border-zinc-800">
+            {parsed.definition ? <DagGraph tasks={parsed.definition.tasks} /> : <p className="p-4 font-mono text-xs text-rose-500">{parsed.error}</p>}
+          </div>
+        </div>
+      )}
+      {issues && issues.errors.length > 0 && (
+        <ul aria-label="Definition issues" className="mt-3 max-h-28 space-y-1 overflow-y-auto rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-700 dark:text-amber-400">
+          {issues.errors.map((error) => (
+            <li key={error}>• {error}</li>
+          ))}
+        </ul>
+      )}
       {unknownHandlers.length > 0 && (
         <p className="mt-3 text-xs text-amber-600 dark:text-amber-400">
           Not registered on this control plane: {unknownHandlers.join(', ')}. Available: {handlerTypes.data?.join(', ')}.
@@ -352,11 +390,20 @@ function PublishDialog({
   )
 }
 
-function RunDialog({ definition, onClose }: { definition: WorkflowDefinition; onClose: () => void }) {
+/** Also used by the execution view's "Run again", which passes the earlier run's input. */
+export function RunDialog({
+  definition,
+  initialInput,
+  onClose,
+}: {
+  definition: { name: string; version: number; tasks: { handlerType: string }[] }
+  initialInput?: Json
+  onClose: () => void
+}) {
   const navigate = useNavigate()
   const submit = useSubmitExecution()
   const template = TEMPLATES.find((t) => t.definition.name === definition.name)
-  const [input, setInput] = useState(() => JSON.stringify(template?.input ?? {}, null, 2))
+  const [input, setInput] = useState(() => JSON.stringify(initialInput ?? template?.input ?? {}, null, 2))
   const [idempotencyKey, setIdempotencyKey] = useState<string>(() => crypto.randomUUID())
   const [error, setError] = useState<string>()
 
@@ -400,8 +447,13 @@ function RunDialog({ definition, onClose }: { definition: WorkflowDefinition; on
     >
       <div className="space-y-4">
         <Field label="Input (JSON object, max 64 KB)" hint={definition.tasks.some((t) => t.handlerType === 'delay' || t.handlerType === 'chaos') ? 'Demo handlers read delayMs and failureRate from the input.' : undefined}>
-          <textarea value={input} onChange={(event) => setInput(event.target.value)} spellCheck={false} className={cn(textareaClass, 'h-40 resize-y')} />
+          <textarea aria-label="Input JSON" value={input} onChange={(event) => setInput(event.target.value)} spellCheck={false} className={cn(textareaClass, 'h-40 resize-y')} />
         </Field>
+        {input.includes('"***"') && (
+          <p className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-700 dark:text-amber-400">
+            The API returns secret-looking fields as "***". Re-enter their real values, or the new run receives the mask literally.
+          </p>
+        )}
         <Field label="Idempotency-Key" hint="Resubmitting with the same key and input returns the original execution instead of starting a duplicate.">
           <div className="flex gap-2">
             <input value={idempotencyKey} onChange={(event) => setIdempotencyKey(event.target.value)} maxLength={200} className={cn(inputClass, 'font-mono text-xs')} />

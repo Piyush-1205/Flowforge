@@ -1,7 +1,7 @@
 import { ListChecks, Rocket } from 'lucide-react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useExecutions, useWorkflows, WORKFLOW_STATUSES, type ExecutionSummary, type WorkflowStatus } from '../api'
-import { cn, useNow, formatDuration, WORKFLOW_STATUS } from '../lib'
+import { cn, useNow, formatDuration, useRowNavigation, WORKFLOW_STATUS } from '../lib'
 import { Button, Card, EmptyState, IdChip, inputClass, PageHeader, Pagination, RelativeTime, rowClass, Skeleton, tableClass, TaskProgress, tdClass, thClass, WorkflowStatusBadge } from '../components/ui'
 
 const PAGE_SIZE = 25
@@ -77,6 +77,7 @@ export function Executions() {
 
 export function ExecutionTable({ executions, now, compact }: { executions?: ExecutionSummary[]; now: number; compact?: boolean }) {
   const navigate = useNavigate()
+  const active = useRowNavigation(compact ? 0 : (executions?.length ?? 0), (index) => navigate(`/executions/${executions![index].id}`))
   return (
     <div className="overflow-x-auto">
       <table className={tableClass}>
@@ -99,11 +100,11 @@ export function ExecutionTable({ executions, now, compact }: { executions?: Exec
                   </td>
                 </tr>
               ))
-            : executions.map((execution) => {
+            : executions.map((execution, index) => {
                 const settled = !WORKFLOW_STATUS[execution.status].live
                 const end = settled ? Date.parse(execution.updatedAt) : now
                 return (
-                  <tr key={execution.id} onClick={() => navigate(`/executions/${execution.id}`)} className={cn(rowClass, 'cursor-pointer')}>
+                  <tr key={execution.id} data-active={index === active} onClick={() => navigate(`/executions/${execution.id}`)} className={cn(rowClass, 'cursor-pointer')}>
                     <td className={tdClass}>
                       <span className="font-medium">{execution.workflowName}</span>
                       <span className="ml-1.5 text-xs text-zinc-500">v{execution.workflowVersion}</span>

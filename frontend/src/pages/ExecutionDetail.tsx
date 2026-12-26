@@ -1,4 +1,4 @@
-import { ArrowLeft, Ban, Hourglass, MousePointerClick, RotateCcw, SearchX, Timer } from 'lucide-react'
+import { ArrowLeft, Ban, ChartLine, Hourglass, MousePointerClick, Play, RotateCcw, SearchX, Timer, Waypoints } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -17,8 +17,9 @@ import {
 } from '../api'
 import { DagGraph } from '../components/DagGraph'
 import { Timeline } from '../components/Timeline'
-import { Button, Card, EmptyState, IdChip, JsonView, Modal, RelativeTime, rowClass, Skeleton, tableClass, TaskStatusBadge, tdClass, thClass, WorkflowStatusBadge } from '../components/ui'
-import { cn, useNow, formatAbsolute, formatDuration, layoutDag, TASK_STATUS, TONES } from '../lib'
+import { Button, Card, EmptyState, IdChip, JsonView, linkButtonClass, Modal, RelativeTime, rowClass, Skeleton, tableClass, TaskStatusBadge, tdClass, thClass, WorkflowStatusBadge } from '../components/ui'
+import { cn, useNow, formatAbsolute, formatDuration, grafanaUrl, layoutDag, LINKS, TASK_STATUS, TONES } from '../lib'
+import { RunDialog } from './Workflows'
 
 export function ExecutionDetail() {
   const { id = '' } = useParams()
@@ -109,6 +110,7 @@ export function ExecutionDetail() {
 
 function Header({ execution, now, settled }: { execution: WorkflowExecution; now: number; settled: boolean }) {
   const [confirm, setConfirm] = useState<'cancel' | 'retry'>()
+  const [runAgain, setRunAgain] = useState(false)
   const cancel = useCancelExecution()
   const retry = useRetryExecution()
   const { canOperate } = usePermissions()
@@ -170,7 +172,20 @@ function Header({ execution, now, settled }: { execution: WorkflowExecution; now
               ))}
           </div>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          {execution.traceId && (
+            <a href={`${LINKS.jaeger}/trace/${execution.traceId}`} target="_blank" rel="noreferrer" className={linkButtonClass}>
+              <Waypoints className="size-4" /> View trace
+            </a>
+          )}
+          <a href={grafanaUrl(Date.parse(execution.createdAt), end)} target="_blank" rel="noreferrer" className={linkButtonClass}>
+            <ChartLine className="size-4" /> Metrics
+          </a>
+          {canOperate && (
+            <Button icon={Play} onClick={() => setRunAgain(true)}>
+              Run again
+            </Button>
+          )}
           {canOperate && execution.status === 'RUNNING' && (
             <Button variant="danger" icon={Ban} onClick={() => setConfirm('cancel')}>
               Cancel
@@ -184,6 +199,13 @@ function Header({ execution, now, settled }: { execution: WorkflowExecution; now
         </div>
       </div>
 
+      {runAgain && (
+        <RunDialog
+          definition={{ name: execution.workflowName, version: execution.workflowVersion, tasks: execution.tasks }}
+          initialInput={execution.input}
+          onClose={() => setRunAgain(false)}
+        />
+      )}
       <Modal
         open={confirm === 'cancel'}
         onClose={() => setConfirm(undefined)}
